@@ -63,7 +63,7 @@ Open the panel with the 👁 toolbar icon or **Ctrl+Alt+H**.
 5. Not a real problem? Press **Ignore**. It stays hidden on the next check too.
 
 ### 2 Review
-1. Press **▶ Start review**. The first time, Horus asks whether to save who reviewed each building in the layer (fields `hq_status`, `hq_by`, `hq_time`).
+1. Press **▶ Start review**.
 2. Click the map once so it receives your keys.
 3. Press **V**, click a roof corner, then the same corner at the base. Horus remembers this lean per floor for the grid.
 4. For each building:
@@ -72,17 +72,26 @@ Open the panel with the 👁 toolbar icon or **Ctrl+Alt+H**.
 |---|---|
 | **1 – 9** | move the building to its base (number of floors) |
 | **W A S D** | small move (with Shift: bigger move) |
-| **E** | approve → next building |
+| **B** | select similar neighbours (again = more, Shift = none): the number keys and WASD then move them all together |
+| **E** | approve → next building (Shift = the whole block) |
 | **F** | flag a problem → next building |
 | **N / Q** | next / back |
-| **Ctrl+Z** | undo |
+| **R** | remove the review mark |
+| **L** | Google Earth Pro follows the map, on/off |
+| **Ctrl+Z** | undo a move |
 
-The **Today** bar counts your work toward the daily target. **Export today's report** writes a CSV with a per-reviewer summary. While you edit, Horus warns you instantly if a building now overlaps a neighbour, sits on a road or crosses the grid edge.
+The **Today** box counts different buildings you reviewed or edited (edits count once you save them, so undone work doesn't), and **Grid done** counts finished grids. **Export today's report** writes a CSV and a summary. While you edit, Horus warns you instantly if a building now overlaps a neighbour, sits on a road or crosses the grid edge.
 
 ### ⚙ Settings
 Your name, the daily target, the W A S D step, zooming, instant warnings, which problems to look for, and every threshold. You only need it to tune Horus to your project.
 
-## What it looks for (28 checks)
+### Google Earth Pro
+Press **L** and Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position.
+
+### Possible new and demolished buildings
+Choose a **Reference layer** in ⚙ Settings (for example Google Open Buildings, saved on your computer). Check then lists places where it and your layer disagree. They are only places to look: never copy a reference shape.
+
+## What it looks for (30 checks)
 
 Everything is measured in **metres**, even when your data is in degrees (EPSG:4326).
 
@@ -96,10 +105,15 @@ Everything is measured in **metres**, even when your data is in degrees (EPSG:43
 | Corners almost square · Spike in the outline | Road not connected to network |
 | Building on road · Building very close to road (off by default) | Very short road piece |
 | Building crosses grid edge · Building outside all grids | |
+| Possible new building · Possible demolished building (with a reference layer) | |
 
 ## Privacy
 
-Horus QC makes **no network requests**. Everything runs locally on the layers in your project.
+Horus QC makes **no network requests**. Everything runs locally on the layers in your project. With the Google Earth sync on, Google Earth itself downloads imagery of the area you look at.
+
+## Your data and database
+
+Horus **never** adds or changes fields, tables or indexes, and **never saves edits for you**. It reads layers, and its moves go into the normal QGIS edit session, where you undo or save them. Review marks and counts are kept in a private file in your QGIS profile, with no geometry, coordinates or connection details. A test fails the build if code that could do otherwise is added.
 
 ## Development
 

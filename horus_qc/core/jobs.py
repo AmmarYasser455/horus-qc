@@ -122,7 +122,7 @@ def _layer_data(layer, kind, area_geoms, area_crs, scope, focus=None):
 
 
 def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, canvas=None,
-              enabled=None, ignored=None, focus=None, road_focus=None):
+              enabled=None, ignored=None, focus=None, road_focus=None, reference=None):
     """Snapshot the layers for ``run_job``. Raises ScopeError with a readable message."""
     if buildings is None and roads is None:
         raise ScopeError("Choose a buildings layer and/or a roads layer.")
@@ -166,6 +166,18 @@ def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, 
         else:
             r_data = _layer_data(roads, "road", area_geoms, area_crs, scope)
 
+    ref_data = None
+    if reference is not None and b_data is not None and not live and enabled & {"c_new", "c_removed"}:
+        ref_data = _layer_data(reference, "building", area_geoms, area_crs, scope) if area_geoms else None
+        if ref_data is None:  # whole layer or selection: only the reference around those buildings
+            own = [g for f, g in b_data.geoms.items() if f in b_data.scope and g is not None and not g.isNull()]
+            if own:
+                rect = transformer(buildings.crs(), reference.crs())(QgsGeometry.fromRect(_bbox(own))).boundingBox()
+                geoms = _fetch(reference, expand(rect, metres_to_units(NEIGHBOUR_MARGIN_M, reference.crs())))
+                inside = set() if scope == SCOPE_SELECTED else {
+                    f for f, g in geoms.items() if g is not None and not g.isNull() and rect.contains(g.boundingBox().center())}
+                ref_data = LayerData(reference.id(), reference.name(), reference.crs(), geoms, inside)
+
     # grid cells used by the building-vs-grid checks
     grid_geoms, grid_crs = [], None
     if grid is not None:
@@ -200,6 +212,7 @@ def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, 
         grid_geoms=grid_geoms,
         edge_geoms=edges,
         ignored=set(ignored or ()),
+        reference=ref_data,
     )
 
 

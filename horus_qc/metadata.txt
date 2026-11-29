@@ -4,14 +4,14 @@ qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Simple building & road quality control for grid-based digitising: find problems in your grid, then review every building with the keyboard and move it from roof to base.
-version=1.1.0
+version=1.2.0-beta1
 author=Ammar Yasser
 email=186931310+AmmarYasser455@users.noreply.github.com
 about=Horus QC helps teams that digitise and review buildings and roads from satellite imagery, grid by grid.
 
     Two simple steps:
-    1 Check: one button finds problems in your grid (28 checks, measured in metres): duplicates, overlapping buildings, buildings on roads, buildings crossing the grid edge, broken outlines, roads that stop short of a junction, and more. Problems are grouped by type; click one to zoom to it and read what to do.
-    2 Review: one button walks you through every building in your grid. Pick the roof-to-base lean once (V), then press 1-9 to move each building to its base by its number of floors, E to approve, F to flag. A daily target bar counts your work, and review status can be saved in the layer.
+    1 Check: one button finds problems in your grid (30 checks, measured in metres): duplicates, overlapping buildings, buildings on roads, buildings crossing the grid edge, broken outlines, roads that stop short of a junction, and more. Problems are grouped by type; click one to zoom to it and read what to do.
+    2 Review: one button walks you through every building in your grid. Pick the roof-to-base lean once (V), then press 1-9 to move each building to its base by its number of floors, E to approve, F to flag. B selects similar neighbours so one key moves a whole block, L makes Google Earth Pro follow the map, and a daily target counts your reviews, saved edits and grids. Review marks stay in a private file on your computer: Horus never changes your tables and never saves edits for you.
 
     Horus also warns you instantly when an edit creates a problem. Everything runs on your computer; all edits are undoable with Ctrl+Z.
 
@@ -25,6 +25,7 @@ tags=quality control,qa,qc,buildings,roads,topology,overlap,digitizing,review,va
 experimental=False
 deprecated=False
 hasProcessingProvider=no
-changelog=1.1.0 Simpler panel: two tabs (1 Check, 2 Review) with one big button each, problems grouped by type, and all options in a Settings window. Removed the automatic Fix buttons.
+changelog=1.2.0-beta1 Block moves (B), Google Earth Pro follows the map (L), counts of saved edits and finished grids, possible new and demolished buildings from a reference layer. Review marks are now kept in a private file on your computer; Horus no longer adds fields to layers. Faster on large layers.
+    1.1.0 Simpler panel: two tabs (1 Check, 2 Review) with one big button each, problems grouped by type, and all options in a Settings window. Removed the automatic Fix buttons.
     1.0.1 Review mode: the highlight now follows the building after Ctrl+Z / redo and edits made with other tools.
     1.0.0 First release: 28 checks, 16 one-click fixes, review mode with roof-to-base shift, live checks.

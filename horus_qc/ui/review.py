@@ -4,6 +4,8 @@ Keys (with the map focused):
   E approve + next   F flag + next   N skip   Q back
   1-9 shift to base by N floors   G repeat last shift
   W A S D nudge (Shift = big step)   V pick roof->base vector
+  B grow a block of similar neighbours (Shift+B drop it)   Shift+E approve the whole block
+  R remove the review mark   L Google Earth follows the map (on/off)
   ] / [ next / previous QC error   C check this building now   Esc cancel
 """
 
@@ -23,7 +25,9 @@ from qgis.gui import QgsMapTool
 
 from ..core.geomutils import choose_metric_crs, safe_point, transformer
 from ..core.editing import EditError, ensure_editable
-from ..core.review import APPROVED, FLAGGED, DailyStats, has_review_fields, serpentine_order, set_status, status_of
+from ..core.block import MAX_BLOCK, grow_block
+from ..core.review import APPROVED, FLAGGED, DailyStats, now_text, serpentine_order
+from ..core.store import keys_for, layer_identity
 from .markers import centre_on
 
 PROJECT_SCOPE = "horus_qc"
@@ -36,8 +40,9 @@ class ReviewController(QObject):
     error_nav = pyqtSignal(int)  # +1 / -1 : next / previous QC error
     check_now = pyqtSignal(object)  # building fid to live-check
     tool_toggled = pyqtSignal(bool)
+    earth_key = pyqtSignal()
 
-    def __init__(self, iface, highlighter, settings_getter):
+    def __init__(self, iface, highlighter, settings_getter, store):
         super().__init__()
         self.iface = iface
         self.canvas = iface.mapCanvas()
@@ -48,7 +53,11 @@ class ReviewController(QObject):
         self.queue = []
         self.pos = -1
         self.current = None
-        self.session_status = {}
+        self.store = store
+        self._layer_key = ""
+        self._keys = {}  # fid -> stable key
+        self._status = {}  # key -> status
+        self._grid_cache = {}  # fid -> lean key
         self.stats = DailyStats()
         self.vectors = {}
         self.last_mult = 1
@@ -63,7 +72,6 @@ class ReviewController(QObject):
     def set_layers(self, buildings, grid):
         if buildings is not self.layer:
             self.queue, self.pos, self.current = [], -1, None
-            self.session_status = {}
             self.hl.show_current(None, None)
             if self.layer is not None:
                 try:
@@ -75,9 +83,21 @@ class ReviewController(QObject):
                 buildings.geometryChanged.connect(self._on_geometry_changed)
         self.layer = buildings
         self.grid = grid
+        self._keys, self._grid_cache = {}, {}
+        self._layer_key = layer_identity(buildings) if buildings is not None else ""
+        self.reload_status()
         self.changed.emit()
 
+    def reload_status(self):
+        self._status = self.store.statuses(self._layer_key) if self._layer_key else {}
+
+    def key(self, fid):
+        if fid not in self._keys:
+            self._keys.update(keys_for(self.layer, self.layer.primaryKeyAttributes(), [fid]))
+        return self._keys.get(fid, "fid:%d" % fid)
+
     def _on_geometry_changed(self, fid, _geom):
+        self._grid_cache.pop(fid, None)
         if fid == self.current:
             self.refresh_highlight()
 
@@ -86,6 +106,10 @@ class ReviewController(QObject):
         self.queue = serpentine_order(self.layer, fids, s.serpentine_band_m) if self.layer else []
         self.pos = -1
         self.current = None
+        self._grid_cache = {}
+        if self.layer is not None:  # one request for the whole queue instead of one per building
+            self._keys = keys_for(self.layer, self.layer.primaryKeyAttributes(), self.queue)
+        self.reload_status()
         self.changed.emit()
         return len(self.queue)
 
@@ -106,9 +130,7 @@ class ReviewController(QObject):
 
     # ------------------------------------------------------------- status
     def status(self, fid):
-        if self.layer is not None and has_review_fields(self.layer):
-            return status_of(self.layer, fid)
-        return self.session_status.get(fid, "")
+        return self._status.get(self.key(fid), "")
 
     def remaining(self):
         return sum(1 for f in self.queue if self.status(f) not in (APPROVED, FLAGGED))
@@ -130,6 +152,8 @@ class ReviewController(QObject):
                           "All buildings in the queue are reviewed. Well done!", 3 if step > 0 else 0)
 
     def _set_current(self, fid, pos=None):
+        if fid != self.current and self.layer is not None and self.layer.selectedFeatureCount():
+            self.layer.removeSelection()  # or the next number key would move the previous block again
         self.current = fid
         if pos is not None:
             self.pos = pos
@@ -170,25 +194,64 @@ class ReviewController(QObject):
             self._set_current(best[1])
 
     # ------------------------------------------------------------- review actions
-    def mark(self, status):
-        if self.current is None:
+    def mark(self, status, fids=None):
+        if self.current is None or self.layer is None:
             self.message.emit("No building selected. Press N or click a building.", 1)
             return
-        s = self.settings()
-        if self.layer is not None and has_review_fields(self.layer):
-            if not set_status(self.layer, [self.current], status, s.reviewer):
-                self.message.emit("Couldn't write the review status (is the layer read-only?).", 1)
-                return
-        else:
-            self.session_status[self.current] = status
-        self.stats.bump("approved" if status == APPROVED else "flagged")
+        keys = [self.key(f) for f in (fids or [self.current])]
+        try:
+            self.store.set_status(self._layer_key, keys, status, self.settings().reviewer, now_text())
+        except Exception as e:  # disk full, profile on a lost drive...
+            self.message.emit("Couldn't save the review mark on this computer: %s" % e, 1)
+            return
+        self._status.update({k: status for k in keys})
+        self.layer.removeSelection()
         self.go(+1)
+        self.changed.emit()
 
-    def approve(self):
-        self.mark(APPROVED)
+    def approve(self, block=False):
+        targets = self._targets() if block else None
+        self.mark(APPROVED, targets)
+        if targets and len(targets) > 1:
+            self.message.emit("%d buildings approved." % len(targets), 3)
 
     def flag(self):
         self.mark(FLAGGED)
+
+    def unmark(self):
+        if self.current is None:
+            return
+        k = self.key(self.current)
+        try:
+            self.store.clear_status(self._layer_key, [k])
+        except Exception as e:
+            self.message.emit("Couldn't save the review mark on this computer: %s" % e, 1)
+            return
+        self._status.pop(k, None)
+        self.changed.emit()
+        self.message.emit("Review mark removed.", 0)
+
+    # ------------------------------------------------------------- blocks
+    def grow(self):
+        if self.current is None or self.layer is None:
+            self.message.emit("No building selected. Press N or click a building.", 1)
+            return
+        s = self.settings()
+        sel = set(self.layer.selectedFeatureIds())
+        before = sel if self.current in sel else {self.current}
+        block = grow_block(self.layer, self.current, before, set(self.queue), s.block_gap_m, s.block_ratio)
+        self.layer.selectByIds(sorted(block))
+        n = len(block)
+        if n >= MAX_BLOCK:
+            self.message.emit("%d buildings selected: that's the largest block." % n, 1)
+        elif n == len(before):
+            self.message.emit("No more similar neighbours (%d selected)." % n, 0)
+        else:
+            self.message.emit("%d buildings selected. Check the outlines: 1-9 and W A S D now move all of them." % n, 0)
+
+    def drop_block(self):
+        if self.layer is not None:
+            self.layer.removeSelection()
 
     # ------------------------------------------------------------- shifting
     def _targets(self):
@@ -215,11 +278,14 @@ class ReviewController(QObject):
         return "default"
 
     def vector_for(self, fid):
-        geom = None
-        if fid is not None and self.layer is not None:
-            f = self.layer.getFeature(fid)
-            geom = f.geometry() if f.isValid() else None
-        key = self.grid_key(geom)
+        key = self._grid_cache.get(fid)
+        if key is None:
+            geom = None
+            if fid is not None and self.layer is not None:
+                f = self.layer.getFeature(fid)
+                geom = f.geometry() if f.isValid() else None
+            key = self.grid_key(geom)
+            self._grid_cache[fid] = key
         return self.vectors.get(key) or self.vectors.get("default"), key
 
     def translate(self, fids, dx_m, dy_m, label):
@@ -343,7 +409,7 @@ class ReviewController(QObject):
             self.shift(digits[key])
             return True
         actions = {
-            K.Key_E: self.approve,
+            K.Key_E: lambda: self.approve(big),
             K.Key_F: self.flag,
             K.Key_N: lambda: self.go(+1),
             K.Key_Q: lambda: self.go(-1),
@@ -353,6 +419,9 @@ class ReviewController(QObject):
             K.Key_A: lambda: self.nudge(-1, 0, big),
             K.Key_D: lambda: self.nudge(1, 0, big),
             K.Key_V: self.start_pick,
+            K.Key_B: self.drop_block if big else self.grow,
+            K.Key_R: self.unmark,
+            K.Key_L: self.earth_key.emit,
             K.Key_BracketRight: lambda: self.error_nav.emit(1),
             K.Key_BracketLeft: lambda: self.error_nav.emit(-1),
             K.Key_C: lambda: self.check_now.emit(self.current),

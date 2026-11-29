@@ -39,8 +39,15 @@ class HorusQcPlugin:
         self.act_review.setToolTip("Review buildings with the keyboard: 1-9 move to base, E approve, F flag")
         self.act_review.toggled.connect(self.toggle_review)
 
-        for act, shortcut in ((self.act_panel, "Ctrl+Alt+H"), (self.act_run, ""), (self.act_review, "")):
-            self.toolbar.addAction(act)
+        self.act_earth = QAction("Horus QC: Google Earth on/off", self.iface.mainWindow())
+        self.act_earth.triggered.connect(lambda *_: self.ensure_dock().earth.set_on(not self.dock.earth.on))
+        self.act_reopen = QAction("Horus QC: Reopen Google Earth", self.iface.mainWindow())
+        self.act_reopen.triggered.connect(lambda *_: self.ensure_dock().earth.reopen())
+
+        for act, shortcut in ((self.act_panel, "Ctrl+Alt+H"), (self.act_run, ""), (self.act_review, ""),
+                              (self.act_earth, ""), (self.act_reopen, "")):
+            if not act.icon().isNull():
+                self.toolbar.addAction(act)
             self.iface.addPluginToVectorMenu(MENU, act)
             try:
                 self.iface.registerMainWindowAction(act, shortcut)

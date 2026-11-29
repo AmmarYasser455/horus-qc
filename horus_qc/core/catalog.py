@@ -149,6 +149,21 @@ _CHECKS = [
         ("Check that the grid layer is complete.",
          "If the building is real, report it so the grid can be extended."),
     ),
+    CheckDef(
+        "c_new", BUILDING, "Possible new building", LOW,
+        "The reference layer has a building here and your layer doesn't. Reference footprints can be wrong or out "
+        "of date, so this is only a place to look.",
+        ("Check the latest imagery.",
+         "If there really is a building, draw it from the imagery. Don't copy the reference shape.",
+         "Otherwise press Ignore."),
+    ),
+    CheckDef(
+        "c_removed", BUILDING, "Possible demolished building", LOW,
+        "The reference layer has no building here. It may be demolished, newer than the reference, or simply "
+        "missing from it.",
+        ("Check the latest imagery.",
+         "Delete it only if the imagery shows it is gone. Otherwise press Ignore."),
+    ),
     # ------------------------------------------------------------------ roads
     CheckDef(
         "r_null", ROAD, "Empty road", CRITICAL,

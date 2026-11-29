@@ -6,7 +6,7 @@ resolve QGIS enums that moved between versions here, once.
 """
 
 from qgis.PyQt import QtCore
-from qgis.core import Qgis, QgsField, QgsWkbTypes
+from qgis.core import Qgis, QgsWkbTypes
 
 QT_MAJOR = int(QtCore.QT_VERSION_STR.split(".")[0])
 
@@ -57,25 +57,6 @@ def layer_filter(kind):
             "polygon": QgsMapLayerProxyModel.PolygonLayer,
             "line": QgsMapLayerProxyModel.LineLayer,
         }[kind]
-
-
-def make_field(name, kind, length=0):
-    """Create a QgsField of kind 'str', 'int' or 'double' on any QGIS version."""
-    type_names = {"str": "string", "int": "integer", "double": "double"}
-    try:
-        from qgis.PyQt.QtCore import QMetaType
-
-        types = {
-            "str": QMetaType.Type.QString,
-            "int": QMetaType.Type.Int,
-            "double": QMetaType.Type.Double,
-        }
-        return QgsField(name, types[kind], type_names[kind], length)
-    except (AttributeError, TypeError):
-        from qgis.PyQt.QtCore import QVariant
-
-        types = {"str": QVariant.String, "int": QVariant.Int, "double": QVariant.Double}
-        return QgsField(name, types[kind], type_names[kind], length)
 
 
 def rubber_icon(name):

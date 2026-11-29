@@ -8,6 +8,9 @@ from qgis.PyQt.QtCore import QSettings
 from .catalog import CHECKS, DEFAULT_ENABLED
 
 PREFIX = "horus_qc/"
+NEW_IN_1_2 = {"c_new", "c_removed"}
+TARGETS = [("worked", "reviewed or edited buildings"), ("reviewed", "reviewed buildings"),
+           ("edited", "saved edits (new, changed, deleted)")]
 
 
 def _default_reviewer():
@@ -46,12 +49,18 @@ class QcSettings:
     # review workflow
     reviewer: str = field(default_factory=_default_reviewer)
     daily_target: int = 600
+    target_counts: str = "worked"  # worked | reviewed | edited
+    grid_target: int = 0
     nudge_m: float = 0.25
     nudge_big_m: float = 1.0
     auto_zoom: bool = True
     zoom_scale: int = 400
     live_check: bool = True
     serpentine_band_m: float = 40.0
+    block_gap_m: float = 15.0
+    block_ratio: float = 2.0
+    # candidates from a reference layer
+    ref_tolerance_m: float = 5.0
     enabled_checks: set = field(default_factory=lambda: set(DEFAULT_ENABLED))
 
     @classmethod
@@ -77,6 +86,10 @@ class QcSettings:
                     obj.__setattr__(f.name, str(raw))
             except (TypeError, ValueError):
                 pass
+        # checks added since the settings were saved start in their default state
+        known = s.value(PREFIX + "known_checks", None)
+        known = set(str(known).split(",")) if known else set(CHECKS) - NEW_IN_1_2
+        obj.enabled_checks |= {k for k in DEFAULT_ENABLED if k not in known}
         return obj
 
     def save(self):
@@ -86,6 +99,7 @@ class QcSettings:
             if f.name == "enabled_checks":
                 val = ",".join(sorted(val))
             s.setValue(PREFIX + f.name, val)
+        s.setValue(PREFIX + "known_checks", ",".join(sorted(CHECKS)))
 
 
 # (attribute, label, min, max, step, decimals, group) for the Settings tab
@@ -104,6 +118,9 @@ SETTING_SPECS = [
     ("road_min_overlap_m2", "Min building-on-road area (m²)", 0.0, 50.0, 0.1, 2, "Buildings vs roads & grids"),
     ("road_setback_m", "Set-back distance from road (m)", 0.0, 50.0, 0.5, 1, "Buildings vs roads & grids"),
     ("grid_edge_m", "Ignore road ends within (m) of grid edge", 0.0, 100.0, 1.0, 1, "Buildings vs roads & grids"),
+    ("block_gap_m", "Block (B): neighbours closer than (m)", 0.0, 100.0, 1.0, 1, "Block moves"),
+    ("block_ratio", "Block (B): size at most this many times bigger or smaller", 1.0, 20.0, 0.25, 2, "Block moves"),
+    ("ref_tolerance_m", "Same building if closer than (m)", 0.0, 50.0, 0.5, 1, "Reference layer"),
     ("connect_tolerance_m", "Roads connected if closer than (m)", 0.0, 2.0, 0.01, 2, "Roads"),
     ("undershoot_m", "Undershoot search distance (m)", 0.0, 50.0, 0.5, 1, "Roads"),
     ("overshoot_m", "Overshoot max tail length (m)", 0.0, 50.0, 0.5, 1, "Roads"),

@@ -15,7 +15,6 @@ from qgis.PyQt.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -29,7 +28,6 @@ from qgis.PyQt.QtWidgets import (
 )
 from qgis.core import (
     QgsApplication,
-    QgsFeatureRequest,
     QgsProject,
     QgsTask,
     QgsVectorFileWriter,
@@ -41,20 +39,26 @@ from ..compat import GEOM_LINE, GEOM_POLYGON, MSG_CRITICAL, MSG_INFO, MSG_SUCCES
 from ..core.catalog import CHECKS, CRITICAL, HIGH, LOW, MEDIUM, SEVERITY_COLORS, SEVERITY_RANK
 from ..core.engine import Cancelled, run_job
 from ..core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED, SCOPE_SELECTED, ScopeError, build_job
-from ..core.review import BY_FIELD, STATUS_FIELD, TIME_FIELD, add_review_fields, has_review_fields, today_text
+from ..core.review import APPROVED, FLAGGED, today_text
+from ..core.store import LocalStore, keys_for, layer_identity
+from ..core.worklog import WorkTracker
 from ..core.settings import QcSettings
+from .earth import EarthSync
 from .live import LiveChecker
 from .markers import ErrorLayer, Highlighter, zoom_to
 from .review import ReviewController, describe_vector
 
 PROJECT_SCOPE = "horus_qc"
 IGNORED_KEY = "ignored"
+REFERENCE_KEY = "reference_layer"
 LEVELS = {0: MSG_INFO, 1: MSG_WARNING, 2: MSG_CRITICAL, 3: MSG_SUCCESS}
 KEYWORDS = {
     "buildings": ("build", "bldg", "footprint", "house", "مبان", "مبنى"),
     "roads": ("road", "street", "way", "track", "طرق", "شارع"),
     "grid": ("grid", "zone", "block", "tile", "sheet", "cell", "شبك"),
 }
+# footprints to compare with, never the layer being edited
+REFERENCE_NAMES = ("open_build", "open build", "openbuild", "overture", "reference", "مرجع")
 AREA_AUTO = "auto"
 AREA_CHOICES = [
     (AREA_AUTO, "Auto: my selected grid cells, else the map view"),
@@ -99,10 +103,13 @@ class HorusDock(QDockWidget):
         self.groups = {}  # check key -> group tree item
         self.task = None
         self._grid_watch = None
-        self._fields_asked = set()
+        self._closed = False
+        self.store = LocalStore()
+        self.work = WorkTracker(self.store)
         self.error_layer = ErrorLayer()
         self.hl = Highlighter(self.canvas)
-        self.review = ReviewController(iface, self.hl, lambda: self.settings)
+        self.review = ReviewController(iface, self.hl, lambda: self.settings, self.store)
+        self.earth = EarthSync(self.canvas)
         self.live = LiveChecker(iface, self.hl, lambda: self.settings, self.ignored_keys)
 
         root = QWidget()
@@ -130,11 +137,17 @@ class HorusDock(QDockWidget):
         self.review.error_nav.connect(self.step_error)
         self.review.check_now.connect(lambda fid: fid is not None and self.live.check_now({fid}))
         self.review.tool_toggled.connect(self._on_tool_toggled)
+        self.review.earth_key.connect(lambda: self.earth.set_on(not self.earth.on))
+        self.earth.toggled.connect(self._on_earth)
+        self.earth.message.connect(lambda text, lvl: self.push(text, lvl, 8))
+        self.work.saved.connect(self._on_saved)
         QgsProject.instance().cleared.connect(self._on_project_cleared)
         QgsProject.instance().readProject.connect(self._on_read_project)
 
         self._autodetect_layers()
         self._layers_changed()
+        if not self.store.persistent:
+            self.push("Review marks can't be saved on this computer and last until QGIS closes: %s" % self.store.error, 1, 10)
 
     # ================================================================ helpers
     def push(self, text, level=0, duration=5):
@@ -148,6 +161,14 @@ class HorusDock(QDockWidget):
 
     def grid(self):
         return self.cb_grid.currentLayer()
+
+    def reference(self):
+        raw, _ok = QgsProject.instance().readEntry(PROJECT_SCOPE, REFERENCE_KEY, "")
+        lyr = QgsProject.instance().mapLayer(raw) if raw else None
+        return lyr if lyr is not None and lyr is not self.buildings() else None
+
+    def set_reference(self, layer):
+        QgsProject.instance().writeEntry(PROJECT_SCOPE, REFERENCE_KEY, layer.id() if layer is not None else "")
 
     def ignored_keys(self):
         raw, _ok = QgsProject.instance().readEntry(PROJECT_SCOPE, IGNORED_KEY, "")
@@ -266,7 +287,9 @@ class HorusDock(QDockWidget):
 
         def find(kind, combo, gtype):
             for lyr in layers:
-                if lyr.geometryType() == gtype and any(k in lyr.name().lower() for k in KEYWORDS[kind]):
+                name = lyr.name().lower()
+                if lyr.geometryType() == gtype and any(k in name for k in KEYWORDS[kind]) \
+                        and not any(k in name for k in REFERENCE_NAMES):
                     combo.setLayer(lyr)
                     return True
             return False
@@ -278,6 +301,8 @@ class HorusDock(QDockWidget):
             self.cb_grid.setLayer(None)
 
     def _layers_changed(self, *_):
+        if self._closed:  # the layer lists can still fire while QGIS removes the panel
+            return
         if self._grid_watch is not None:
             try:
                 self._grid_watch.selectionChanged.disconnect(self._grid_selection_changed)
@@ -288,6 +313,7 @@ class HorusDock(QDockWidget):
             self._grid_watch.selectionChanged.connect(self._grid_selection_changed)
         self.review.set_layers(self.buildings(), self.grid())
         self.live.watch(self.buildings(), self.roads(), self.grid())
+        self.work.watch(self.buildings())
         self.refresh()
 
     def _grid_selection_changed(self, *_):
@@ -305,7 +331,8 @@ class HorusDock(QDockWidget):
             return
         try:
             job = build_job(self.settings, self.buildings(), self.roads(), self.grid(),
-                            self.current_scope(), self.canvas, ignored=self.ignored_keys())
+                            self.current_scope(), self.canvas, ignored=self.ignored_keys(),
+                            reference=self.reference())
         except ScopeError as e:
             self.push(str(e), 1)
             return
@@ -529,8 +556,17 @@ class HorusDock(QDockWidget):
         self.pb_today = QProgressBar()
         self.pb_today.setFormat("%v / %m buildings")
         self.lbl_stats = QLabel()
+        self.lbl_stats.setWordWrap(True)
         dl.addWidget(self.pb_today)
         dl.addWidget(self.lbl_stats)
+        gr = QHBoxLayout()
+        self.lbl_grids = QLabel()
+        self.btn_grid = QPushButton("Grid done")
+        self.btn_grid.setToolTip("Count the selected grid cell, or the one holding the current building (press again to undo)")
+        self.btn_grid.clicked.connect(self.toggle_grid_done)
+        gr.addWidget(self.lbl_grids, 1)
+        gr.addWidget(self.btn_grid)
+        dl.addLayout(gr)
         lay.addWidget(day)
 
         self.btn_review = QPushButton("▶  Start review")
@@ -554,14 +590,23 @@ class HorusDock(QDockWidget):
         ll.addWidget(self.btn_pick)
         lay.addWidget(lean)
 
+        self.btn_earth = QPushButton("Google Earth follows the map  (L)")
+        self.btn_earth.setCheckable(True)
+        self.btn_earth.setToolTip("Google Earth Pro moves with the QGIS map. While the map stands still you can pan it "
+                                  "and use its history. Closed it? Vector › Horus QC › Reopen Google Earth.")
+        self.btn_earth.toggled.connect(lambda on: self.earth.set_on(on))
+        lay.addWidget(self.btn_earth)
+
         keys = QLabel(
             "<table cellspacing=4>"
             "<tr><td><b>1–9</b></td><td>move to base (number of floors)</td></tr>"
             "<tr><td><b>W A S D</b></td><td>small move &nbsp;(Shift = bigger)</td></tr>"
-            "<tr><td><b>E</b></td><td>approve → next</td></tr>"
+            "<tr><td><b>B</b></td><td>select similar neighbours &nbsp;(again = more, Shift = none)</td></tr>"
+            "<tr><td><b>E</b></td><td>approve → next &nbsp;(Shift = whole block)</td></tr>"
             "<tr><td><b>F</b></td><td>flag a problem → next</td></tr>"
             "<tr><td><b>N / Q</b></td><td>next / back</td></tr>"
-            "<tr><td><b>Ctrl+Z</b></td><td>undo</td></tr>"
+            "<tr><td><b>R</b></td><td>remove the review mark</td></tr>"
+            "<tr><td><b>Ctrl+Z</b></td><td>undo a move</td></tr>"
             "</table>")
         keys.setStyleSheet("background: palette(base); border-radius: 4px; padding: 6px;")
         lay.addWidget(keys)
@@ -577,22 +622,45 @@ class HorusDock(QDockWidget):
         lay.addWidget(b_rep, 0, Qt.AlignmentFlag.AlignRight)
         return w
 
-    def add_review_fields(self, ask=True):
-        lyr = self.buildings()
-        if lyr is None:
-            return False
-        if ask:
-            ans = QMessageBox.question(
-                self, "Horus QC",
-                "Save who reviewed each building, and when, in '%s'?\n\n"
-                "This adds three fields: %s, %s, %s." % (lyr.name(), STATUS_FIELD, BY_FIELD, TIME_FIELD))
-            if ans != QMessageBox.StandardButton.Yes:
-                return False
-        ok = add_review_fields(lyr)
-        self.push("Review status will be saved in the layer." if ok else
-                  "Couldn't add the fields (read-only layer?). Review status is kept until QGIS closes.", 3 if ok else 1)
+    def _on_earth(self, on):
+        self.btn_earth.blockSignals(True)
+        self.btn_earth.setChecked(on)
+        self.btn_earth.blockSignals(False)
+
+    def _on_saved(self):
+        self.review.reload_status()
         self.refresh()
-        return ok
+
+    def _grid_cells(self):
+        """(grid feature ids): the selected cells, else the one holding the current building."""
+        grid = self.grid()
+        if grid is None:
+            return []
+        if grid.selectedFeatureCount():
+            return sorted(grid.selectedFeatureIds())
+        _vec, key = self.review.vector_for(self.review.current)
+        return [int(key.rsplit(":", 1)[1])] if self.review.current is not None and key != "default" else []
+
+    def toggle_grid_done(self):
+        fids = self._grid_cells()
+        if not fids:
+            self.push("Select your grid cell first.", 1)
+            return
+        grid = self.grid()
+        layer_key = layer_identity(grid)
+        keys = keys_for(grid, grid.primaryKeyAttributes(), fids)
+        done = not all(self.store.grid_done(layer_key, k) for k in keys.values())
+        try:
+            for k in keys.values():
+                self.store.set_grid_done(today_text(), layer_key, k, done)
+        except Exception as e:
+            self.push("Couldn't save it on this computer: %s" % e, 1)
+            return
+        left = self.review.remaining()
+        note = " %d buildings in this area aren't reviewed yet." % left if done and left else ""
+        self.push(("%d grid cell%s counted as done." % (len(keys), "" if len(keys) == 1 else "s") if done
+                   else "No longer counted as done.") + note, 1 if note else 3)
+        self.refresh()
 
     def build_queue(self):
         lyr = self.buildings()
@@ -608,14 +676,11 @@ class HorusDock(QDockWidget):
         self.refresh()
         return n
 
-    def start_review(self, ask_fields=True):
+    def start_review(self):
         lyr = self.buildings()
         if lyr is None:
             self.push("Choose your buildings layer on the Check tab first.", 1)
             return False
-        if ask_fields and not has_review_fields(lyr) and lyr.id() not in self._fields_asked:
-            self._fields_asked.add(lyr.id())
-            self.add_review_fields(ask=True)
         if not self.build_queue():
             self.push("No buildings in this area. Zoom to your grid or select your grid cell.", 1)
             return False
@@ -639,13 +704,17 @@ class HorusDock(QDockWidget):
     def refresh(self, *_):
         """Update every label from the current state."""
         self.lbl_area.setText(self._area_text())
-        st = self.review.stats
+        day = self.store.today(today_text())
         target = max(1, self.settings.daily_target)
         self.pb_today.setMaximum(target)
-        self.pb_today.setValue(min(target, st.reviewed))
-        c = st.counts
-        self.lbl_stats.setText("✔ %d approved   ·   ⚑ %d flagged   ·   ↘ %d moved"
-                               % (c["approved"], c["flagged"], c["shifted"]))
+        count = day[self.settings.target_counts] if self.settings.target_counts in day else day["worked"]
+        self.pb_today.setValue(min(target, count))
+        self.pb_today.setFormat("%d / %d buildings" % (count, target))
+        self.lbl_stats.setText("Reviewed: %d approved · %d flagged<br>Saved edits: %d new · %d changed · %d deleted"
+                               % (day["approved"], day["flagged"], day["added"], day["changed"], day["deleted"]))
+        self.lbl_grids.setText("Grids done: %d%s" % (
+            day["grids"], " / %d" % self.settings.grid_target if self.settings.grid_target else ""))
+        self.btn_grid.setEnabled(self.grid() is not None)
         if self.review.queue:
             pos = self.review.pos + 1 if self.review.pos >= 0 else 0
             self.lbl_pos.setText("Building %d of %d · %d left" % (pos, len(self.review.queue), self.review.remaining()))
@@ -657,33 +726,27 @@ class HorusDock(QDockWidget):
                                 "corner at the base.</i>")
 
     def export_report(self):
-        lyr = self.buildings()
-        if lyr is None or not has_review_fields(lyr):
-            self.push("The report needs the review fields: answer Yes when Start review asks, "
-                      "or use ⚙ Settings › Save review status in the buildings layer.", 1)
-            return
         path, _ = QFileDialog.getSaveFileName(self, "Export today's report",
                                               "horus_review_%s.csv" % today_text(), "CSV (*.csv)")
-        if not path:
-            return
+        if path:
+            self.write_report(path)
+
+    def write_report(self, path):
+        """Today's reviews of this layer and the day's totals, from the private file on this computer."""
         day = today_text()
-        expr = "\"%s\" LIKE '%s%%'" % (TIME_FIELD, day)
-        rows, per_person = [], {}
-        for f in lyr.getFeatures(QgsFeatureRequest().setFilterExpression(expr)):
-            status, who, when = f[STATUS_FIELD], f[BY_FIELD], f[TIME_FIELD]
-            rows.append([f.id(), status, who, when])
-            per_person.setdefault(str(who), {}).setdefault(str(status), 0)
-            per_person[str(who)][str(status)] += 1
+        lyr = self.buildings()
+        rows = self.store.reviewed_on(day, layer_identity(lyr)) if lyr is not None else []
         with open(path, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
-            w.writerow(["fid", "status", "reviewer", "time"])
-            w.writerows(rows)
-        summary_path = os.path.splitext(path)[0] + "_summary.csv"
-        with open(summary_path, "w", newline="", encoding="utf-8-sig") as fh:
+            w.writerow(["building", "status", "reviewer", "time"])
+            for _layer, feat, status, who, when in rows:
+                w.writerow([feat.split(":", 1)[1].replace("\x1f", " "), status, who, when])
+        c = self.store.today(day)
+        with open(os.path.splitext(path)[0] + "_summary.csv", "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
-            w.writerow(["date", "reviewer", "approved", "flagged", "total"])
-            for who, counts in sorted(per_person.items()):
-                w.writerow([day, who, counts.get("approved", 0), counts.get("flagged", 0), sum(counts.values())])
+            cols = [APPROVED, FLAGGED, "added", "changed", "deleted", "worked", "grids"]
+            w.writerow(["date", "reviewer"] + cols)
+            w.writerow([day, self.settings.reviewer] + [c[k] for k in cols])
         self.push("Report saved: %d buildings reviewed today (%s)" % (len(rows), path), 3)
 
     # ================================================================ lifecycle
@@ -703,9 +766,12 @@ class HorusDock(QDockWidget):
         self.refresh()
 
     def cleanup(self):
+        self._closed = True
         if self.task is not None:
             self.task.cancel()
         self.live.stop()
+        self.earth.cleanup()
+        self.work.watch(None)
         self.review.deactivate()
         self.review.set_layers(None, None)
         if self._grid_watch is not None:
@@ -715,6 +781,7 @@ class HorusDock(QDockWidget):
                 pass
         self.hl.clear()
         self.error_layer.clear()
+        self.store.close()
         project = QgsProject.instance()
         for sig, slot in ((project.cleared, self._on_project_cleared), (project.readProject, self._on_read_project)):
             try:

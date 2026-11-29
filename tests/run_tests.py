@@ -6,9 +6,11 @@ Linux:    QT_QPA_PLATFORM=offscreen python3 tests/run_tests.py
 
 import os
 import sys
+import tempfile
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ["HORUS_QC_STORE"] = os.path.join(tempfile.mkdtemp(prefix="horus_tests_"), "review.sqlite")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 

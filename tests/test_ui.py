@@ -10,7 +10,7 @@ from qgis.PyQt.QtGui import QKeyEvent
 from qgis.core import QgsCoordinateReferenceSystem, QgsPointXY, QgsProject, QgsRectangle
 
 from horus_qc.core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED
-from horus_qc.core.review import APPROVED, STATUS_FIELD, add_review_fields
+from horus_qc.core.review import APPROVED
 from tests.fixtures import BUILDINGS, GRID, ROADS, fid_of, make_layer
 
 
@@ -114,9 +114,8 @@ class UiTest(unittest.TestCase):
     def test_review_keys_shift_and_approve(self):
         d = self.dock
         rc = d.review
-        self.assertTrue(add_review_fields(self.b))
         self.set_area(SCOPE_ALL)
-        self.assertTrue(d.start_review(ask_fields=False))
+        self.assertTrue(d.start_review())
         self.assertEqual(len(rc.queue), len(BUILDINGS))
         self.assertIs(self.iface.mapCanvas().mapTool(), rc.tool)
         self.assertIsNotNone(rc.current)
@@ -136,20 +135,109 @@ class UiTest(unittest.TestCase):
         self.assertAlmostEqual(after2.x() - after.x(), 0.25, places=4)
         done_before = d.pb_today.value()
         key(rc.tool, Qt.Key.Key_E, "e")
-        self.assertEqual(self.b.getFeature(fid)[STATUS_FIELD], APPROVED)
+        self.assertEqual(rc.status(fid), APPROVED)
+        self.assertEqual([f.name() for f in self.b.fields()], ["name"])
         self.assertNotEqual(rc.current, fid)
         self.assertEqual(rc.remaining(), len(BUILDINGS) - 1)
         self.assertEqual(d.pb_today.value(), min(done_before + 1, d.pb_today.maximum()))
         self.assertFalse(rc.on_key(Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier))
         # the highlight follows undo
         rc._set_current(fid)
-        self.b.undoStack().undo()  # status
         self.b.undoStack().undo()  # nudge
         band = rc.hl.current_bands[0].asGeometry()
         self.assertAlmostEqual(band.centroid().asPoint().x(), after.x(), places=3)
         d.btn_review.setChecked(False)
         self.assertIsNot(self.iface.mapCanvas().mapTool(), rc.tool)
         self.assertIn("Start", d.btn_review.text())
+
+    def test_block_moves_once_and_is_never_moved_by_accident(self):
+        d, rc = self.dock, self.dock.review
+        self.set_area(SCOPE_ALL)
+        self.assertTrue(d.start_review())
+        rc.start_pick()
+        rc.on_click(QgsPointXY(100, 100))
+        rc.on_click(QgsPointXY(99, 100))
+        rc._set_current(fid_of(self.b, "wall_a"))
+        x = lambda f: self.b.getFeature(f).geometry().centroid().asPoint().x()  # noqa: E731
+        a, b = fid_of(self.b, "wall_a"), fid_of(self.b, "wall_b")
+        start = x(a), x(b)
+        key(rc.tool, Qt.Key.Key_B, "b")
+        self.assertEqual(set(self.b.selectedFeatureIds()), {a, b})
+        key(rc.tool, Qt.Key.Key_2, "2")
+        self.assertAlmostEqual(x(a) - start[0], -2, places=4)
+        self.assertAlmostEqual(x(b) - start[1], -2, places=4)
+        rc.on_key(Qt.Key.Key_E, Qt.KeyboardModifier.ShiftModifier)  # approve the whole block
+        self.assertEqual((rc.status(a), rc.status(b)), (APPROVED, APPROVED))
+        self.assertEqual(self.b.selectedFeatureCount(), 0)
+        moved = x(a), x(b)
+        key(rc.tool, Qt.Key.Key_3, "3")
+        self.assertEqual((x(a), x(b)), moved)
+        rc._set_current(a)
+        key(rc.tool, Qt.Key.Key_R, "r")
+        self.assertEqual(rc.status(a), "")
+        # plain E on a selected block approves one building and lets go of the rest
+        self.b.selectByIds([a, b])
+        rc._set_current(a)
+        key(rc.tool, Qt.Key.Key_E, "e")
+        self.assertEqual(self.b.selectedFeatureCount(), 0)
+
+    def test_review_marks_and_report_survive_reopening(self):
+        d, rc = self.dock, self.dock.review
+        self.set_area(SCOPE_ALL)
+        d.start_review()
+        fid = rc.current
+        key(rc.tool, Qt.Key.Key_F, "f")
+        self.plugin.unload()
+        self.plugin.initGui()
+        self.plugin.toggle_panel(True)
+        self.dock = d = self.plugin.dock
+        self.assertEqual(d.review.status(fid), "flagged")
+        out = os.path.join(tempfile.mkdtemp(), "r.csv")
+        d.write_report(out)
+        with open(out, encoding="utf-8-sig") as fh:
+            self.assertIn("flagged", fh.read())
+        self.assertTrue(os.path.exists(out.replace(".csv", "_summary.csv")))
+
+    def test_grid_done_button(self):
+        d = self.dock
+        self.g.selectAll()
+        d.toggle_grid_done()
+        self.assertIn("Grids done: 1", d.lbl_grids.text())
+        d.toggle_grid_done()
+        self.assertIn("Grids done: 0", d.lbl_grids.text())
+
+    def test_key_presses_do_not_query_every_building(self):
+        d, rc = self.dock, self.dock.review
+        self.set_area(SCOPE_ALL)
+        d.start_review()
+        calls = []
+        import horus_qc.ui.review as mod
+        real = mod.keys_for
+        mod.keys_for = lambda *a: calls.append(a) or real(*a)
+        try:
+            for _ in range(5):
+                key(rc.tool, Qt.Key.Key_E, "e")
+        finally:
+            mod.keys_for = real
+        self.assertEqual(calls, [])
+
+    def test_earth_key_toggles_the_button(self):
+        d = self.dock
+        opened = []
+        d.earth.opener = lambda p: opened.append(p) or True
+        key(d.review.tool, Qt.Key.Key_L, "l")
+        self.assertTrue(d.btn_earth.isChecked())
+        key(d.review.tool, Qt.Key.Key_L, "l")
+        self.assertFalse(d.btn_earth.isChecked())
+        self.assertEqual(len(opened), 1)
+
+    def test_reference_layer_is_never_picked_for_editing(self):
+        QgsProject.instance().removeAllMapLayers()
+        make_layer("building", BUILDINGS, name="open_buildings_v3")
+        mine = self.b = make_layer("building", BUILDINGS, name="my buildings")
+        self.r = make_layer("road", ROADS, name="roads")
+        self.dock._autodetect_layers()
+        self.assertIs(self.dock.buildings(), mine)
 
     def test_settings_dialog_applies_changes(self):
         from horus_qc.ui.settings_dialog import SettingsDialog

@@ -3,6 +3,7 @@
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -11,7 +12,6 @@ from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPushButton,
     QScrollArea,
     QSpinBox,
     QTreeWidget,
@@ -21,8 +21,10 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..core.catalog import BUILDING_CHECKS, ROAD_CHECKS
-from ..core.review import has_review_fields
-from ..core.settings import SETTING_SPECS, QcSettings
+from qgis.gui import QgsMapLayerComboBox
+
+from ..compat import layer_filter
+from ..core.settings import SETTING_SPECS, TARGETS, QcSettings
 
 
 class SettingsDialog(QDialog):
@@ -49,6 +51,22 @@ class SettingsDialog(QDialog):
         f.addRow("Your name", self.ed_reviewer)
         self.sp_target = self._int(self.s.daily_target, 1, 100000, lambda v: self._set("daily_target", v))
         f.addRow("Daily target", self.sp_target)
+        self.cb_counts = QComboBox()
+        for key, label in TARGETS:
+            self.cb_counts.addItem(label, key)
+        self.cb_counts.setCurrentIndex(max(0, self.cb_counts.findData(self.s.target_counts)))
+        self.cb_counts.currentIndexChanged.connect(lambda *_: self._set("target_counts", self.cb_counts.currentData()))
+        f.addRow("The target counts", self.cb_counts)
+        self.sp_grids = self._int(self.s.grid_target, 0, 1000, lambda v: self._set("grid_target", v))
+        f.addRow("Grids per day (0 = no target)", self.sp_grids)
+        self.cb_ref = QgsMapLayerComboBox()
+        self.cb_ref.setFilters(layer_filter("polygon"))
+        self.cb_ref.setAllowEmptyLayer(True)
+        self.cb_ref.setLayer(dock.reference())
+        self.cb_ref.setToolTip("Optional footprints (for example Google Open Buildings) used only to point at possible new or "
+                               "demolished buildings")
+        self.cb_ref.layerChanged.connect(lambda *_: dock.set_reference(self.cb_ref.currentLayer()))
+        f.addRow("Reference layer", self.cb_ref)
         self.chk_skip = QCheckBox("Skip buildings already approved or flagged")
         self.chk_skip.setChecked(dock.review.only_unreviewed)
         self.chk_skip.toggled.connect(lambda v: setattr(dock.review, "only_unreviewed", v))
@@ -72,14 +90,12 @@ class SettingsDialog(QDialog):
         self.chk_live.setChecked(self.s.live_check)
         self.chk_live.toggled.connect(lambda v: self._set("live_check", v))
         f.addRow(self.chk_live)
-        self.lbl_fields = QLabel()
-        self.lbl_fields.setWordWrap(True)
-        self.btn_fields = QPushButton("Save review status in the buildings layer")
-        self.btn_fields.clicked.connect(self._add_fields)
-        f.addRow(self.lbl_fields)
-        f.addRow(self.btn_fields)
+        note = QLabel("Review marks and counts are kept in a private file on this computer. Horus never adds fields to your "
+                      "layers and never saves your edits for you.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        f.addRow(note)
         lay.addWidget(rv)
-        self._refresh_fields()
 
         # ---------------------------------------------------------- checks
         ck = QGroupBox("Which problems to look for")
@@ -161,19 +177,6 @@ class SettingsDialog(QDialog):
         else:
             self.s.enabled_checks.discard(key)
         self.s.save()
-
-    def _refresh_fields(self):
-        lyr = self.dock.buildings()
-        if lyr is not None and has_review_fields(lyr):
-            self.lbl_fields.setText("✔ Review status is saved in the buildings layer (hq_status, hq_by, hq_time).")
-            self.btn_fields.setVisible(False)
-        else:
-            self.lbl_fields.setText("Review status is only kept until QGIS closes.")
-            self.btn_fields.setVisible(lyr is not None)
-
-    def _add_fields(self):
-        self.dock.add_review_fields(ask=True)
-        self._refresh_fields()
 
     def _reset(self):
         d = QcSettings()

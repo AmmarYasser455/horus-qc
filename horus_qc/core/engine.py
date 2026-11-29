@@ -85,6 +85,7 @@ class Job:
     grid_geoms: list = field(default_factory=list)  # grid CRS
     edge_geoms: list = field(default_factory=list)  # grid_crs, where the data is cut
     ignored: set = field(default_factory=set)
+    reference: LayerData = None  # footprints that only point at places to look
 
 
 # --------------------------------------------------------------------------- run
@@ -133,6 +134,9 @@ def run_job(job, progress=None, is_cancelled=None):
 
     if job.buildings is not None:
         errors += _building_checks(job, b_m, r_m, grids_m, lambda f, m="": tick(0.05 + 0.6 * f, m))
+    if job.buildings is not None and job.reference is not None:
+        errors += _candidate_checks(job, b_m, metric_geoms(job.reference))
+        tick(0.65, "Compared with the reference layer")
     if job.roads is not None:
         errors += _road_checks(job, r_m, edge_m, lambda f, m="": tick(0.65 + 0.35 * f, m))
 
@@ -179,6 +183,27 @@ def _index(geoms):
     for fid, g in geoms.items():
         idx.addFeature(fid, g.boundingBox())
     return idx
+
+
+# --------------------------------------------------------------------------- candidates
+def _candidate_checks(job, b_m, ref_m):
+    """Places where the buildings and the reference disagree. Never a shape to copy."""
+    tol = job.settings.ref_tolerance_m
+    mine, ref = _usable_polygons(b_m), _usable_polygons(ref_m)
+    out = []
+    for key, ld, own, others, other_id, msg in (
+            ("c_new", job.reference, ref, mine, job.buildings.layer_id, "Reference building of %.0f m² with nothing here"),
+            ("c_removed", job.buildings, mine, ref, job.reference.layer_id, "Building of %.0f m² not in the reference")):
+        add, idx = _Emitter(job, ld), _index(others)
+        for fid in sorted(ld.scope):
+            g = own.get(fid)
+            if g is None or g.area() < job.settings.min_area_m2:
+                continue
+            near = idx.intersects(expand(g.boundingBox(), tol))
+            if not any(g.distance(others[c]) <= tol for c in near):
+                add(key, fid, g, msg % g.area(), other=other_id, value=g.area())
+        out += add.out
+    return out
 
 
 # --------------------------------------------------------------------------- buildings
