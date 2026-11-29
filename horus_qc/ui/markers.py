@@ -5,6 +5,7 @@ from qgis.PyQt.QtGui import QColor
 from qgis.core import (
     QgsCategorizedSymbolRenderer,
     QgsCoordinateTransform,
+    QgsCsException,
     QgsFeature,
     QgsGeometry,
     QgsMarkerSymbol,
@@ -70,7 +71,7 @@ class ErrorLayer:
                 continue
             try:
                 p.transform(cache[key])
-            except Exception:
+            except QgsCsException:  # outside the map projection: no marker, still in the list
                 continue
             f = QgsFeature(lyr.fields())
             f.setGeometry(p)

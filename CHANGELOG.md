@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 (2026-11-29)
+
+- Safer error handling, as asked by the plugins.qgis.org security scan. No change in how Horus works.
+
 ## 1.2.0 (2026-11-29)
 
 - Home-row review keys (A S D F G H J K L) that win over QGIS shortcuts during review; group moves (G); counts of saved edits and finished grids; possible new and demolished buildings from a reference layer; Google Earth Pro follows the map (J, experimental). Review marks are kept in a private file on your computer: Horus no longer adds fields to layers. Faster on large layers.

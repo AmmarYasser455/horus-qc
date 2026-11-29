@@ -130,12 +130,9 @@ def safe_point(geom):
     """A representative point that never throws on invalid geometry."""
     if geom is None or geom.isNull() or geom.isEmpty():
         return QgsGeometry()
-    try:
-        p = geom.pointOnSurface()
-        if not p.isNull() and not p.isEmpty():
-            return p
-    except Exception:
-        pass
+    p = geom.pointOnSurface()  # null, not an exception, if the geometry is too broken
+    if not p.isNull() and not p.isEmpty():
+        return p
     return QgsGeometry.fromPointXY(geom.boundingBox().center())
 
 

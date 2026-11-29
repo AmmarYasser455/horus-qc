@@ -4,7 +4,7 @@ qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Simple building & road quality control for grid-based digitising: find problems in your grid, then review every building with the keyboard and move it from roof to base.
-version=1.2.0
+version=1.2.1
 author=Ammar Yasser
 email=186931310+AmmarYasser455@users.noreply.github.com
 about=Horus QC helps teams that digitise and review buildings and roads from satellite imagery, grid by grid.
@@ -25,7 +25,8 @@ tags=quality control,qa,qc,buildings,roads,topology,overlap,digitizing,review,va
 experimental=False
 deprecated=False
 hasProcessingProvider=no
-changelog=1.2.0 Home-row review keys (A S D F G H J K L) that win over QGIS shortcuts during review; group moves (G); counts of saved edits and finished grids; possible new and demolished buildings from a reference layer; Google Earth Pro follows the map (J, experimental). Review marks are kept in a private file on your computer: Horus no longer adds fields to layers. Faster on large layers.
+changelog=1.2.1 Safer error handling, as asked by the plugins.qgis.org security scan. No change in how Horus works.
+    1.2.0 Home-row review keys (A S D F G H J K L) that win over QGIS shortcuts during review; group moves (G); counts of saved edits and finished grids; possible new and demolished buildings from a reference layer; Google Earth Pro follows the map (J, experimental). Review marks are kept in a private file on your computer: Horus no longer adds fields to layers. Faster on large layers.
     1.1.0 Simpler panel: two tabs (1 Check, 2 Review) with one big button each, problems grouped by type, and all options in a Settings window. Removed the automatic Fix buttons.
     1.0.1 Review mode: the highlight now follows the building after Ctrl+Z / redo and edits made with other tools.
     1.0.0 First release: 28 checks, 16 one-click fixes, review mode with roof-to-base shift, live checks.

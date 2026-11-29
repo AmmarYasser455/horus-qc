@@ -49,19 +49,13 @@ class HorusQcPlugin:
             if not act.icon().isNull():
                 self.toolbar.addAction(act)
             self.iface.addPluginToVectorMenu(MENU, act)
-            try:
-                self.iface.registerMainWindowAction(act, shortcut)
-            except Exception:
-                pass
+            self.iface.registerMainWindowAction(act, shortcut)
             self.actions.append(act)
 
     def unload(self):
         for act in self.actions:
             self.iface.removePluginVectorMenu(MENU, act)
-            try:
-                self.iface.unregisterMainWindowAction(act)
-            except Exception:
-                pass
+            self.iface.unregisterMainWindowAction(act)
         self.actions = []
         if self.dock is not None:
             self.dock.cleanup()

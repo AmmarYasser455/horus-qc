@@ -6,6 +6,19 @@ on:
   pull_request:
 
 jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Same scan as plugins.qgis.org (any finding blocks a plugin there)
+        run: |
+          python3 -m pip install -q bandit==1.9.4 detect-secrets==1.5.0
+          python3 -m bandit -q -r horus_qc
+          detect-secrets scan --all-files horus_qc | python3 -c "import json,sys; r=json.load(sys.stdin)['results']; print(r); sys.exit(bool(r))"
+
   qgis:
     name: QGIS ${{ matrix.qgis }}
     runs-on: ubuntu-latest

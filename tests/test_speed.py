@@ -428,6 +428,30 @@ class Candidates(unittest.TestCase):
         self.assertEqual(self.found(SCOPE_ALL, ref=False), {})
 
 
+class BrokenData(unittest.TestCase):
+    def test_safe_point_never_raises(self):
+        from horus_qc.core.geomutils import safe_point
+
+        for wkt in ("POLYGON((0 0, 10 10, 10 0, 0 10, 0 0))", "POLYGON((0 0, 1 1, 0 0))", "POLYGON((0 0, 0 0, 0 0, 0 0))",
+                    "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0),(9 9, 11 9, 11 11, 9 11, 9 9))", "POLYGON EMPTY", "LINESTRING(1 1, 1 1)",
+                    "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 0)),((0 0, 1 0, 1 1, 0 0)))"):
+            safe_point(QgsGeometry.fromWkt(wkt))
+        for g in (None, QgsGeometry(), QgsGeometry.fromWkt("POLYGON((0 0, 1e308 0, 1e308 1e308, 0 0))")):
+            safe_point(g)
+
+    def test_marker_that_cannot_be_projected_is_skipped(self):
+        from horus_qc.core.engine import QcError
+        from horus_qc.ui.markers import ErrorLayer
+
+        QgsProject.instance().removeAllMapLayers()
+        lyr = make_layer("building", {"a": sq(0, 0, 10)}, crs="EPSG:4326")
+        mk = lambda fid, wkt: QcError("b_tiny", lyr.id(), "b", fid, QgsGeometry.fromWkt(wkt), "m")  # noqa: E731
+        layer = ErrorLayer()
+        layer.rebuild([mk(1, "POINT(31 30)"), mk(2, "POINT(31 9000)"), mk(3, "POINT(31.1 30)")], QgsCoordinateReferenceSystem("EPSG:32636"))
+        self.assertEqual(layer.layer().featureCount(), 2)
+        layer.clear()
+
+
 class SavedSettings(unittest.TestCase):
     def test_upgrade_turns_new_checks_on_and_keeps_choices(self):
         from qgis.PyQt.QtCore import QSettings
