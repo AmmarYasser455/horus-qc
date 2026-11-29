@@ -24,7 +24,7 @@
 Horus QC is made for teams that **review building footprints and roads against satellite imagery, one grid cell at a time**. The panel has two tabs, each with one big button:
 
 - **1 Check** finds the problems in your grid and lists them by type. Click a problem to zoom to it and read what to do.
-- **2 Review** walks you through every building in your grid. Press **1–9** to move a building from its roof to its base, then **E** to approve it.
+- **2 Review** walks you through every building in your grid. Press **1–9** to move a building from its roof to its base, then **A** to approve it.
 
 It's the QGIS successor of [OVC (Overlap Violation Checker)](https://github.com/AmmarYasser455/ovc), rewritten in pure PyQGIS, so there's **nothing to `pip install`** and it works offline.
 
@@ -65,28 +65,32 @@ Open the panel with the 👁 toolbar icon or **Ctrl+Alt+H**.
 ### 2 Review
 1. Press **▶ Start review**.
 2. Click the map once so it receives your keys.
-3. Press **V**, click a roof corner, then the same corner at the base. Horus remembers this lean per floor for the grid.
+3. Press **K**, click a roof corner, then the same corner at the base. Horus remembers this lean per floor for the grid.
 4. For each building:
 
 | Key | What it does |
 |---|---|
-| **1 – 9** | move the building to its base (number of floors) |
-| **W A S D** | small move (with Shift: bigger move) |
-| **B** | select similar neighbours (again = more, Shift = none): the number keys and WASD then move them all together |
-| **E** | approve → next building (Shift = the whole block) |
+| **A** | approve → next building (Shift = the whole group) |
+| **S / D** | skip / back |
 | **F** | flag a problem → next building |
-| **N / Q** | next / back |
-| **R** | remove the review mark |
-| **L** | Google Earth Pro follows the map, on/off |
+| **G** | group similar neighbours (again = more, Shift = none): the moves below then apply to all of them |
+| **H** | same move again |
+| **J** | Google Earth Pro follows the map, on/off |
+| **K** | pick the lean |
+| **L** | remove the review mark |
+| **1 – 9** | move the building to its base (number of floors) |
+| **Arrows** | small move (with Shift: bigger move) |
 | **Ctrl+Z** | undo a move |
+
+While review runs these keys win over QGIS shortcuts. Stop review and your own shortcuts work again.
 
 The **Today** box counts different buildings you reviewed or edited (edits count once you save them, so undone work doesn't), and **Grid done** counts finished grids. **Export today's report** writes a CSV and a summary. While you edit, Horus warns you instantly if a building now overlaps a neighbour, sits on a road or crosses the grid edge.
 
 ### ⚙ Settings
-Your name, the daily target, the W A S D step, zooming, instant warnings, which problems to look for, and every threshold. You only need it to tune Horus to your project.
+Your name, the daily target, the arrow key step, zooming, instant warnings, which problems to look for, and every threshold. You only need it to tune Horus to your project.
 
 ### Google Earth Pro
-Press **L** and Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position.
+Press **J** and Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position.
 
 ### Possible new and demolished buildings
 Choose a **Reference layer** in ⚙ Settings (for example Google Open Buildings, saved on your computer). Check then lists places where it and your layer disagree. They are only places to look: never copy a reference shape.

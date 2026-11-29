@@ -36,7 +36,7 @@ class HorusQcPlugin:
 
         self.act_review = QAction(self.icon("review.svg"), "Horus QC: Start review", self.iface.mainWindow())
         self.act_review.setCheckable(True)
-        self.act_review.setToolTip("Review buildings with the keyboard: 1-9 move to base, E approve, F flag")
+        self.act_review.setToolTip("Review buildings with the keyboard: 1-9 move to base, A approve, F flag")
         self.act_review.toggled.connect(self.toggle_review)
 
         self.act_earth = QAction("Horus QC: Google Earth on/off", self.iface.mainWindow())

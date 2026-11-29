@@ -130,11 +130,11 @@ class UiTest(unittest.TestCase):
         after = self.b.getFeature(fid).geometry().centroid().asPoint()
         self.assertAlmostEqual(after.x() - before.x(), -2.0, places=4)
         self.assertAlmostEqual(after.y() - before.y(), -3.0, places=4)
-        key(rc.tool, Qt.Key.Key_D, "d")
+        key(rc.tool, Qt.Key.Key_Right, "")
         after2 = self.b.getFeature(fid).geometry().centroid().asPoint()
         self.assertAlmostEqual(after2.x() - after.x(), 0.25, places=4)
         done_before = d.pb_today.value()
-        key(rc.tool, Qt.Key.Key_E, "e")
+        key(rc.tool, Qt.Key.Key_A, "a")
         self.assertEqual(rc.status(fid), APPROVED)
         self.assertEqual([f.name() for f in self.b.fields()], ["name"])
         self.assertNotEqual(rc.current, fid)
@@ -161,24 +161,24 @@ class UiTest(unittest.TestCase):
         x = lambda f: self.b.getFeature(f).geometry().centroid().asPoint().x()  # noqa: E731
         a, b = fid_of(self.b, "wall_a"), fid_of(self.b, "wall_b")
         start = x(a), x(b)
-        key(rc.tool, Qt.Key.Key_B, "b")
+        key(rc.tool, Qt.Key.Key_G, "g")
         self.assertEqual(set(self.b.selectedFeatureIds()), {a, b})
         key(rc.tool, Qt.Key.Key_2, "2")
         self.assertAlmostEqual(x(a) - start[0], -2, places=4)
         self.assertAlmostEqual(x(b) - start[1], -2, places=4)
-        rc.on_key(Qt.Key.Key_E, Qt.KeyboardModifier.ShiftModifier)  # approve the whole block
+        rc.on_key(Qt.Key.Key_A, Qt.KeyboardModifier.ShiftModifier)  # approve the whole block
         self.assertEqual((rc.status(a), rc.status(b)), (APPROVED, APPROVED))
         self.assertEqual(self.b.selectedFeatureCount(), 0)
         moved = x(a), x(b)
         key(rc.tool, Qt.Key.Key_3, "3")
         self.assertEqual((x(a), x(b)), moved)
         rc._set_current(a)
-        key(rc.tool, Qt.Key.Key_R, "r")
+        key(rc.tool, Qt.Key.Key_L, "l")
         self.assertEqual(rc.status(a), "")
-        # plain E on a selected block approves one building and lets go of the rest
+        # plain A on a selected block approves one building and lets go of the rest
         self.b.selectByIds([a, b])
         rc._set_current(a)
-        key(rc.tool, Qt.Key.Key_E, "e")
+        key(rc.tool, Qt.Key.Key_A, "a")
         self.assertEqual(self.b.selectedFeatureCount(), 0)
 
     def test_review_marks_and_report_survive_reopening(self):
@@ -216,7 +216,7 @@ class UiTest(unittest.TestCase):
         mod.keys_for = lambda *a: calls.append(a) or real(*a)
         try:
             for _ in range(5):
-                key(rc.tool, Qt.Key.Key_E, "e")
+                key(rc.tool, Qt.Key.Key_A, "a")
         finally:
             mod.keys_for = real
         self.assertEqual(calls, [])
@@ -225,9 +225,9 @@ class UiTest(unittest.TestCase):
         d = self.dock
         opened = []
         d.earth.opener = lambda p: opened.append(p) or True
-        key(d.review.tool, Qt.Key.Key_L, "l")
+        key(d.review.tool, Qt.Key.Key_J, "j")
         self.assertTrue(d.btn_earth.isChecked())
-        key(d.review.tool, Qt.Key.Key_L, "l")
+        key(d.review.tool, Qt.Key.Key_J, "j")
         self.assertFalse(d.btn_earth.isChecked())
         self.assertEqual(len(opened), 1)
 
@@ -238,6 +238,58 @@ class UiTest(unittest.TestCase):
         self.r = make_layer("road", ROADS, name="roads")
         self.dock._autodetect_layers()
         self.assertIs(self.dock.buildings(), mine)
+
+    def test_home_row_keys_beat_qgis_shortcuts_only_during_review(self):
+        from qgis.PyQt.QtGui import QKeySequence
+        from qgis.PyQt.QtTest import QTest
+        from qgis.PyQt.QtWidgets import QMainWindow, QVBoxLayout, QWidget
+        from horus_qc.compat import QAction
+
+        d, rc, canvas = self.dock, self.dock.review, self.iface.mapCanvas()
+        win, box, fired = QMainWindow(), QWidget(), []
+        QVBoxLayout(box).addWidget(canvas)
+        win.setCentralWidget(box)
+        for k in ("S", "G", "Left"):  # S is snapping in QGIS; G and Left stand for the user's own shortcuts
+            act = QAction(win)
+            act.setShortcut(QKeySequence(k))
+            act.triggered.connect(lambda *_a, k=k: fired.append(k))
+            win.addAction(act)
+        try:
+            win.show()
+            win.activateWindow()
+            canvas.setFocus()
+            wait_for(lambda: canvas.hasFocus(), 5)
+            self.set_area(SCOPE_ALL)
+            QTest.keyClick(canvas, Qt.Key.Key_S)
+            self.assertEqual(fired, ["S"])  # before review QGIS gets it
+            d.start_review()
+            rc._set_current(fid_of(self.b, "wall_a"))
+            x = lambda: self.b.getFeature(fid_of(self.b, "wall_a")).geometry().centroid().asPoint().x()  # noqa: E731
+            extent, start, pos = canvas.extent(), x(), rc.pos
+            QTest.keyClick(canvas, Qt.Key.Key_Left)
+            self.assertAlmostEqual(x() - start, -0.25, places=4)  # moved once
+            self.assertEqual(canvas.extent(), extent)  # and the map didn't pan
+            QTest.keyClick(canvas, Qt.Key.Key_G)
+            self.assertEqual(self.b.selectedFeatureCount(), 2)
+            QTest.keyClick(canvas, Qt.Key.Key_S)
+            self.assertNotEqual(rc.pos, pos)
+            self.assertEqual(fired, ["S"])  # none of them reached QGIS
+            d.btn_review.setChecked(False)
+            rc.deactivate()
+            QTest.keyClick(canvas, Qt.Key.Key_S)
+            self.assertEqual(fired, ["S", "S"])  # after review QGIS has it back
+        finally:
+            canvas.setParent(None)
+            win.close()
+
+    def test_every_home_row_key_does_something_and_old_keys_do_not(self):
+        rc, none = self.dock.review, Qt.KeyboardModifier.NoModifier
+        for k in "ASDFGHJKL":
+            self.assertIsNotNone(rc.action_for(getattr(Qt.Key, "Key_" + k), none), k)
+        for k in "WEQNBRV":
+            self.assertIsNone(rc.action_for(getattr(Qt.Key, "Key_" + k), none), k)
+        for k in "SZ":
+            self.assertIsNone(rc.action_for(getattr(Qt.Key, "Key_" + k), Qt.KeyboardModifier.ControlModifier), k)
 
     def test_settings_dialog_applies_changes(self):
         from horus_qc.ui.settings_dialog import SettingsDialog

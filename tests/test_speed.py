@@ -110,8 +110,8 @@ class DatabaseGuard(unittest.TestCase):
             dock.cb_area.setCurrentIndex(dock.cb_area.findData(SCOPE_ALL))
             self.assertTrue(dock.start_review())
             rc = dock.review
-            rc.on_key(Qt.Key.Key_D, Qt.KeyboardModifier.NoModifier)
-            rc.on_key(Qt.Key.Key_E, Qt.KeyboardModifier.NoModifier)
+            rc.on_key(Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier)
+            rc.on_key(Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier)
             rc.on_key(Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier)
             self.assertTrue(lyr.isModified())  # the move waits in the edit buffer...
             self.assertEqual(rows(), before)  # ...and nothing was saved for the user

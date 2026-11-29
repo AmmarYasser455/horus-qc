@@ -583,14 +583,14 @@ class HorusDock(QDockWidget):
         ll = QVBoxLayout(lean)
         self.lbl_vector = QLabel()
         self.lbl_vector.setWordWrap(True)
-        self.btn_pick = QPushButton("Pick the lean  (V)")
+        self.btn_pick = QPushButton("Pick the lean  (K)")
         self.btn_pick.setToolTip("Click a roof corner, then the same corner at the base of the building")
         self.btn_pick.clicked.connect(self.review.start_pick)
         ll.addWidget(self.lbl_vector)
         ll.addWidget(self.btn_pick)
         lay.addWidget(lean)
 
-        self.btn_earth = QPushButton("Google Earth follows the map  (L)")
+        self.btn_earth = QPushButton("Google Earth follows the map  (J)")
         self.btn_earth.setCheckable(True)
         self.btn_earth.setToolTip("Google Earth Pro moves with the QGIS map. While the map stands still you can pan it "
                                   "and use its history. Closed it? Vector › Horus QC › Reopen Google Earth.")
@@ -599,18 +599,19 @@ class HorusDock(QDockWidget):
 
         keys = QLabel(
             "<table cellspacing=4>"
-            "<tr><td><b>1–9</b></td><td>move to base (number of floors)</td></tr>"
-            "<tr><td><b>W A S D</b></td><td>small move &nbsp;(Shift = bigger)</td></tr>"
-            "<tr><td><b>B</b></td><td>select similar neighbours &nbsp;(again = more, Shift = none)</td></tr>"
-            "<tr><td><b>E</b></td><td>approve → next &nbsp;(Shift = whole block)</td></tr>"
+            "<tr><td><b>A</b></td><td>approve → next &nbsp;(Shift = whole group)</td></tr>"
+            "<tr><td><b>S / D</b></td><td>skip / back</td></tr>"
             "<tr><td><b>F</b></td><td>flag a problem → next</td></tr>"
-            "<tr><td><b>N / Q</b></td><td>next / back</td></tr>"
-            "<tr><td><b>R</b></td><td>remove the review mark</td></tr>"
+            "<tr><td><b>G</b></td><td>group similar neighbours &nbsp;(again = more, Shift = none)</td></tr>"
+            "<tr><td><b>H</b></td><td>same move again</td></tr>"
+            "<tr><td><b>J / K / L</b></td><td>Google Earth / pick the lean / remove the mark</td></tr>"
+            "<tr><td><b>1–9</b></td><td>move to base (number of floors)</td></tr>"
+            "<tr><td><b>Arrows</b></td><td>small move &nbsp;(Shift = bigger)</td></tr>"
             "<tr><td><b>Ctrl+Z</b></td><td>undo a move</td></tr>"
             "</table>")
         keys.setStyleSheet("background: palette(base); border-radius: 4px; padding: 6px;")
         lay.addWidget(keys)
-        hint = QLabel("Click the map once after starting so it receives your keys.")
+        hint = QLabel("Click the map once after starting so it receives your keys. During review they win over QGIS shortcuts.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray;")
         lay.addWidget(hint)

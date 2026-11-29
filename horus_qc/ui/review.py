@@ -1,18 +1,17 @@
 """Review mode: a keyboard-driven map tool for the daily building review.
 
-Keys (with the map focused):
-  E approve + next   F flag + next   N skip   Q back
-  1-9 shift to base by N floors   G repeat last shift
-  W A S D nudge (Shift = big step)   V pick roof->base vector
-  B grow a block of similar neighbours (Shift+B drop it)   Shift+E approve the whole block
-  R remove the review mark   L Google Earth follows the map (on/off)
+Keys, along the home row (they win over QGIS shortcuts only while this tool is active):
+  A approve + next (Shift = whole block)   S skip   D back   F flag + next
+  G grow a group of similar neighbours (Shift = drop it)   H same move again
+  J Google Earth follows the map   K pick the roof->base lean   L remove the review mark
+  1-9 move to base by N floors   arrows small move (Shift = bigger)
   ] / [ next / previous QC error   C check this building now   Esc cancel
 """
 
 import json
 import math
 
-from qgis.PyQt.QtCore import QObject, Qt, pyqtSignal
+from qgis.PyQt.QtCore import QEvent, QObject, Qt, pyqtSignal
 from qgis.core import (
     QgsCoordinateTransform,
     QgsFeatureRequest,
@@ -196,7 +195,7 @@ class ReviewController(QObject):
     # ------------------------------------------------------------- review actions
     def mark(self, status, fids=None):
         if self.current is None or self.layer is None:
-            self.message.emit("No building selected. Press N or click a building.", 1)
+            self.message.emit("No building selected. Press S or click a building.", 1)
             return
         keys = [self.key(f) for f in (fids or [self.current])]
         try:
@@ -234,7 +233,7 @@ class ReviewController(QObject):
     # ------------------------------------------------------------- blocks
     def grow(self):
         if self.current is None or self.layer is None:
-            self.message.emit("No building selected. Press N or click a building.", 1)
+            self.message.emit("No building selected. Press S or click a building.", 1)
             return
         s = self.settings()
         sel = set(self.layer.selectedFeatureIds())
@@ -247,7 +246,7 @@ class ReviewController(QObject):
         elif n == len(before):
             self.message.emit("No more similar neighbours (%d selected)." % n, 0)
         else:
-            self.message.emit("%d buildings selected. Check the outlines: 1-9 and W A S D now move all of them." % n, 0)
+            self.message.emit("%d buildings selected. Check the outlines: 1-9 and the arrows now move all of them." % n, 0)
 
     def drop_block(self):
         if self.layer is not None:
@@ -290,7 +289,7 @@ class ReviewController(QObject):
 
     def translate(self, fids, dx_m, dy_m, label):
         if not fids:
-            self.message.emit("No building selected. Press N or click a building.", 1)
+            self.message.emit("No building selected. Press S or click a building.", 1)
             return 0
         try:
             ensure_editable(self.layer)
@@ -318,7 +317,7 @@ class ReviewController(QObject):
         mult = self.last_mult if mult is None else mult
         vec, _key = self.vector_for(self.current)
         if not vec:
-            self.message.emit("No lean yet: press V, click a roof corner, then the same corner at the base.", 1)
+            self.message.emit("No lean yet: press K, click a roof corner, then the same corner at the base.", 1)
             return
         n = self.translate(self._targets(), vec[0] * mult, vec[1] * mult, "shift to base x%d" % mult)
         if n:
@@ -399,39 +398,58 @@ class ReviewController(QObject):
         QgsProject.instance().writeEntry(PROJECT_SCOPE, VECTORS_KEY, json.dumps(self.vectors))
 
     # ------------------------------------------------------------- keyboard
-    def on_key(self, key, modifiers):
+    def action_for(self, key, modifiers):
+        """The function a key runs, or None if Horus doesn't use it."""
         if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
-            return False
+            return None
         big = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
         K = Qt.Key
         digits = {getattr(K, "Key_%d" % d): d for d in range(1, 10)}
         if key in digits:
-            self.shift(digits[key])
-            return True
-        actions = {
-            K.Key_E: lambda: self.approve(big),
+            return lambda: self.shift(digits[key])
+        return {
+            K.Key_A: lambda: self.approve(big),
+            K.Key_S: lambda: self.go(+1),
+            K.Key_D: lambda: self.go(-1),
             K.Key_F: self.flag,
-            K.Key_N: lambda: self.go(+1),
-            K.Key_Q: lambda: self.go(-1),
-            K.Key_G: lambda: self.shift(None),
-            K.Key_W: lambda: self.nudge(0, 1, big),
-            K.Key_S: lambda: self.nudge(0, -1, big),
-            K.Key_A: lambda: self.nudge(-1, 0, big),
-            K.Key_D: lambda: self.nudge(1, 0, big),
-            K.Key_V: self.start_pick,
-            K.Key_B: self.drop_block if big else self.grow,
-            K.Key_R: self.unmark,
-            K.Key_L: self.earth_key.emit,
+            K.Key_G: self.drop_block if big else self.grow,
+            K.Key_H: lambda: self.shift(None),
+            K.Key_J: self.earth_key.emit,
+            K.Key_K: self.start_pick,
+            K.Key_L: self.unmark,
+            K.Key_Up: lambda: self.nudge(0, 1, big),
+            K.Key_Down: lambda: self.nudge(0, -1, big),
+            K.Key_Left: lambda: self.nudge(-1, 0, big),
+            K.Key_Right: lambda: self.nudge(1, 0, big),
             K.Key_BracketRight: lambda: self.error_nav.emit(1),
             K.Key_BracketLeft: lambda: self.error_nav.emit(-1),
             K.Key_C: lambda: self.check_now.emit(self.current),
             K.Key_Escape: self.cancel_pick,
-        }
-        fn = actions.get(key)
+        }.get(key)
+
+    def on_key(self, key, modifiers):
+        fn = self.action_for(key, modifiers)
         if fn is None:
             return False
         fn()
         return True
+
+
+class KeyFilter(QObject):
+    """While review runs, Horus's keys beat QGIS shortcuts (S is snapping) and the map's own arrow panning."""
+
+    def __init__(self, controller):
+        super().__init__()
+        self.ctrl = controller
+
+    def eventFilter(self, _obj, e):  # noqa: N802
+        if e.type() == QEvent.Type.ShortcutOverride:
+            if self.ctrl.action_for(e.key(), e.modifiers() & ~Qt.KeyboardModifier.KeypadModifier) is not None:
+                e.accept()  # send it on as a normal key press instead of a QGIS shortcut
+                return True
+        elif e.type() == QEvent.Type.KeyPress:
+            return self.ctrl.on_key(e.key(), e.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+        return False
 
 
 def describe_vector(vec):
@@ -449,6 +467,7 @@ class ReviewTool(QgsMapTool):
         super().__init__(canvas)
         self.ctrl = controller
         self.setCursor(Qt.CursorShape.CrossCursor)
+        self.keys = KeyFilter(controller)
 
     def canvasReleaseEvent(self, e):  # noqa: N802
         if e.button() == Qt.MouseButton.LeftButton:
@@ -465,8 +484,10 @@ class ReviewTool(QgsMapTool):
 
     def activate(self):
         super().activate()
+        self.canvas().installEventFilter(self.keys)
         self.ctrl.tool_toggled.emit(True)
 
     def deactivate(self):
+        self.canvas().removeEventFilter(self.keys)
         self.ctrl.on_tool_deactivated()
         super().deactivate()
