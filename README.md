@@ -89,8 +89,8 @@ The **Today** box counts different buildings you reviewed or edited (edits count
 ### ⚙ Settings
 Your name, the daily target, the arrow key step, zooming, instant warnings, which problems to look for, and every threshold. You only need it to tune Horus to your project.
 
-### Google Earth Pro
-Press **J** and Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position.
+### Google Earth Pro (experimental)
+Open Google Earth Pro yourself first. Press **J** and Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position.
 
 ### Possible new and demolished buildings
 Choose a **Reference layer** in ⚙ Settings (for example Google Open Buildings, saved on your computer). Check then lists places where it and your layer disagree. They are only places to look: never copy a reference shape.
