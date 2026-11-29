@@ -6,7 +6,7 @@ supportsQt6=True
 description=Simple building & road quality control for grid-based digitising: find problems in your grid, then review every building with the keyboard and move it from roof to base.
 version=1.2.1
 author=Ammar Yasser
-email=186931310+AmmarYasser455@users.noreply.github.com
+email=ammaryasr522@gmail.com
 about=Horus QC helps teams that digitise and review buildings and roads from satellite imagery, grid by grid.
 
     Two simple steps:
