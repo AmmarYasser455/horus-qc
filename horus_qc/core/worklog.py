@@ -20,6 +20,7 @@ from qgis.core import (
 )
 
 from .geomutils import safe_point
+from .grids import cell_label
 from .store import ADDED, BUILDING, CHANGED, DELETED, ROAD, key_of, keys_for, layer_identity
 
 
@@ -44,10 +45,11 @@ def _in_grid_crs(geometry, tx):
 
 
 class GridLabels:
-    """Label of the grid cell holding a geometry: the grid's display name, else its feature id."""
+    """Label of the grid cell holding a geometry: its grid ID, else the grid's display name, else its feature id."""
 
-    def __init__(self, grid):
+    def __init__(self, grid, id_field=""):
         self.grid = grid
+        self.id_field = id_field
 
     def label_for(self, geometries, crs):
         """{key: label} for {key: geometry in ``crs``}; '' where no cell holds it."""
@@ -75,7 +77,9 @@ class GridLabels:
             if cell is None:
                 out[k] = ""
                 continue
-            if cell.id() not in names:
+            if cell.id() not in names and self.id_field:
+                names[cell.id()] = cell_label(cell, self.id_field)
+            elif cell.id() not in names:
                 ctx.setFeature(cell)
                 value = expr.evaluate(ctx)
                 ok = value not in (None, "") and not expr.hasEvalError()
@@ -159,10 +163,11 @@ class WorkTracker(QObject):
 
     saved = pyqtSignal()
 
-    def __init__(self, store, editor_getter=lambda: ""):
+    def __init__(self, store, editor_getter=lambda: "", id_field_getter=lambda: ""):
         super().__init__()
         self.store = store
         self.editor = editor_getter
+        self.id_field = id_field_getter
         self.grid = None
         self._logs = []
 
@@ -178,7 +183,7 @@ class WorkTracker(QObject):
 
     def record(self, log, rows):
         try:
-            cells = GridLabels(self.grid).label_for(rows, log.layer.crs())
+            cells = GridLabels(self.grid, self.id_field()).label_for(rows, log.layer.crs())
             when, who = now_text(), self.editor()
             layer_key, name = layer_identity(log.layer), log.layer.name()
             self.store.log_edits([(when, who, layer_key, log.kind, name, feat, action, cells.get((feat, action), ""))

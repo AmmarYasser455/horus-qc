@@ -1,11 +1,12 @@
 """The Horus QC panel: 1 Check (topology problems, live while you edit), 2 Edit log, Google Earth, ⚙ Settings."""
 
 import csv
+import datetime
 import html
 import json
 import os
 
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPixmap
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
@@ -43,6 +44,7 @@ from qgis.gui import QgsMapLayerComboBox
 from ..compat import GEOM_LINE, GEOM_POLYGON, MSG_CRITICAL, MSG_INFO, MSG_SUCCESS, MSG_WARNING, layer_filter
 from ..core.catalog import CHECKS, CRITICAL, HIGH, LIVE_CHECKS, LOW, MEDIUM, SEVERITY_COLORS, SEVERITY_RANK
 from ..core.engine import Cancelled, run_job
+from ..core.grids import count_buildings, detect_fields, my_cells, time_left_text
 from ..core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED, SCOPE_SELECTED, ScopeError, build_job
 from ..core.settings import QcSettings
 from ..core.store import ADDED, BUILDING, CHANGED, DELETED, ROAD, LocalStore, keys_for, layer_identity
@@ -114,7 +116,17 @@ class HorusDock(QDockWidget):
         self._grid_watch = None
         self._closed = False
         self.store = LocalStore()
-        self.work = WorkTracker(self.store, lambda: self.settings.editor)
+        self.work = WorkTracker(self.store, lambda: self.settings.editor, lambda: self.grid_fields()[0])
+        self.cells = []  # [(GridCell, geometry in grid CRS)] shown in "Your grids"
+        self._grid_wiring = []
+        self._recount = QTimer(self)
+        self._recount.setSingleShot(True)
+        self._recount.setInterval(800)
+        self._recount.timeout.connect(self.refresh_grids)
+        self._clock = QTimer(self)
+        self._clock.setInterval(60000)  # time left, and grids whose date passed
+        self._clock.timeout.connect(self.refresh_grids)
+        self._clock.start()
         self.error_layer = ErrorLayer()
         self.hl = Highlighter(self.canvas)
         self.earth = EarthSync(self.canvas)
@@ -171,6 +183,11 @@ class HorusDock(QDockWidget):
 
     def grid(self):
         return self.cb_grid.currentLayer()
+
+    def grid_fields(self):
+        """(ID, date, building count) fields of the grid layer: the ones chosen in Settings, else detected."""
+        s = self.settings
+        return detect_fields(self.grid(), s.grid_id_field, s.grid_date_field, s.grid_count_field)
 
     def ignored_keys(self):
         raw, _ok = QgsProject.instance().readEntry(PROJECT_SCOPE, IGNORED_KEY, "")
@@ -332,6 +349,7 @@ class HorusDock(QDockWidget):
             self._grid_watch.selectionChanged.connect(self._grid_selection_changed)
         self.live.watch(self.buildings(), self.roads(), self.grid())
         self.work.watch(self.buildings(), self.roads(), self.grid())
+        self._watch_grid_counts()
         self.refresh()
 
     def _grid_selection_changed(self, *_):
@@ -655,11 +673,19 @@ class HorusDock(QDockWidget):
         self.log.itemDoubleClicked.connect(self._zoom_to_logged)
         lay.addWidget(self.log, 2)
 
-        lay.addWidget(QLabel("<b>By grid cell</b>"))
-        self.by_grid = QTreeWidget()
-        self.by_grid.setHeaderLabels(["Grid cell", "Buildings", "Roads"])
-        self.by_grid.setRootIsDecorated(False)
-        lay.addWidget(self.by_grid, 1)
+        lay.addWidget(QLabel("<b>Your grids</b>"))
+        self.grids = QTreeWidget()
+        self.grids.setHeaderLabels(["Grid", "Buildings", "Edited", "Left", "Time left"])
+        self.grids.setRootIsDecorated(False)
+        self.grids.setToolTip("Buildings: from the grid's count field (or counted inside it when it has none).\n"
+                              "Edited: different buildings you saved in it since it was handed out.\n"
+                              "Double-click a grid to zoom to it.")
+        self.grids.itemDoubleClicked.connect(self._zoom_to_grid)
+        lay.addWidget(self.grids, 1)
+        self.lbl_grid_fields = QLabel()
+        self.lbl_grid_fields.setWordWrap(True)
+        self.lbl_grid_fields.setStyleSheet("color: gray;")
+        lay.addWidget(self.lbl_grid_fields)
 
         note = QLabel("Only saved edits count, so undone or discarded work never does. The log stays in a private "
                       "file on this computer.")
@@ -727,6 +753,7 @@ class HorusDock(QDockWidget):
             counts["grids"], " / %d" % self.settings.grid_target if self.settings.grid_target else ""))
         self.btn_grid.setEnabled(self.grid() is not None)
         self._fill_log(day)
+        self.refresh_grids()
 
     def _fill_log(self, day):
         self.log.clear()
@@ -736,13 +763,101 @@ class HorusDock(QDockWidget):
             it.setData(0, Qt.ItemDataRole.UserRole, (kind, feat))
             it.setToolTip(1, layer_name)
             self.log.addTopLevelItem(it)
-        self.by_grid.clear()
-        for grid, n in sorted(self.store.by_grid(day).items(), key=lambda kv: kv[0] or "￿"):
-            self.by_grid.addTopLevelItem(QTreeWidgetItem(
-                [grid or "outside the grid", str(n.get(BUILDING, 0)), str(n.get(ROAD, 0))]))
-        for tree in (self.log, self.by_grid):
-            for col in range(tree.columnCount()):
-                tree.resizeColumnToContents(col)
+        for col in range(self.log.columnCount()):
+            self.log.resizeColumnToContents(col)
+
+    # ---------------------------------------------------------------- your grids
+    def _watch_grid_counts(self):
+        """Recount when buildings or grid cells change, or the map moves (grids without a date)."""
+        for sig, slot in self._grid_wiring:
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):  # the layer is already gone
+                pass
+        self._grid_wiring = []
+        signals = []
+        for lyr in (self.buildings(), self.grid()):
+            if lyr is not None:
+                signals += [lyr.featureAdded, lyr.featureDeleted, lyr.geometryChanged, lyr.afterCommitChanges,
+                            lyr.afterRollBack, lyr.dataChanged]
+        if self.grid() is not None:
+            signals.append(self.grid().attributeValueChanged)
+        for sig in signals:
+            sig.connect(self._schedule_recount)
+            self._grid_wiring.append((sig, self._schedule_recount))
+        self.canvas.extentsChanged.connect(self._view_moved)
+        self._grid_wiring.append((self.canvas.extentsChanged, self._view_moved))
+
+    def _view_moved(self, *_):
+        if self.grid() is not None and not self.grid_fields()[1]:  # undated grids follow the map view
+            self._recount.start()
+
+    def _schedule_recount(self, *_):
+        self._recount.start()
+
+    def refresh_grids(self):
+        """Fill "Your grids": active cells, buildings inside, buildings edited, time left."""
+        grid, buildings = self.grid(), self.buildings()
+        id_field, date_field, count_field = self.grid_fields()
+        now = datetime.datetime.now()
+        view = None
+        if grid is not None and not date_field:
+            tx = QgsCoordinateTransform(self.canvas.mapSettings().destinationCrs(), grid.crs(), QgsProject.instance())
+            try:
+                view = tx.transformBoundingBox(self.canvas.extent())
+            except Exception:  # a map view the grid CRS can't hold shows no grids
+                view = None
+        try:
+            self.cells = my_cells(grid, id_field, date_field, self.settings.grid_hours, now, view, count_field)
+            count_buildings(self.cells, grid.crs() if grid is not None else None, buildings)
+        except Exception as e:  # counting must never get in the way of editing
+            self.cells = []
+            self.grids.clear()
+            self.lbl_grid_fields.setText("Couldn't count the buildings in your grids: %s" % e)
+            return
+        self.grids.clear()
+        grey = QBrush(QColor("gray"))
+        for cell, _geom in self.cells:
+            since = cell.start.strftime("%Y-%m-%d %H:%M:%S") if cell.start is not None else today_text()
+            cell.edited = self.store.edited_in_grid(cell.label, since)
+            left = cell.left(now)
+            it = QTreeWidgetItem([cell.label, str(cell.buildings), str(cell.edited),
+                                  str(max(0, cell.buildings - cell.edited)), time_left_text(left)])
+            it.setData(0, Qt.ItemDataRole.UserRole, cell.fid)
+            for col in (1, 2, 3):
+                it.setTextAlignment(col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if not cell.from_table:
+                it.setToolTip(1, "Counted inside the grid: its count field is empty")
+            if left is not None and left.total_seconds() <= 0:
+                for col in range(5):
+                    it.setForeground(col, grey)
+            if cell.start is not None:
+                it.setToolTip(4, "Handed out %s, expires %s" % (cell.start.strftime("%d %b %H:%M"),
+                                                               cell.expires.strftime("%d %b %H:%M")))
+            self.grids.addTopLevelItem(it)
+        for col in range(self.grids.columnCount()):
+            self.grids.resizeColumnToContents(col)
+        self.lbl_grid_fields.setText(self._grid_fields_text(grid, id_field, date_field, count_field))
+
+    def _grid_fields_text(self, grid, id_field, date_field, count_field):
+        if grid is None:
+            return "Choose your grid layer on the Check tab."
+        if not date_field:
+            return ("No date field found in %s, so these are the grids on the map view. Choose the grid's ID and date "
+                    "fields in ⚙ Settings." % grid.name())
+        if not self.cells:
+            return "No grid handed out in the last %g hours (date field: %s)." % (self.settings.grid_hours, date_field)
+        return "Grid ID: %s · buildings: %s · date: %s · expires %g hours after its date" % (
+            id_field or "feature id", count_field or "counted on the map", date_field, self.settings.grid_hours)
+
+    def _zoom_to_grid(self, item, _col=0):
+        grid = self.grid()
+        fid = item.data(0, Qt.ItemDataRole.UserRole)
+        geom = next((g for c, g in self.cells if c.fid == fid), None)
+        if grid is None or geom is None:
+            return
+        zoom_to(self.canvas, geom, grid.crs())
+        grid.selectByIds([fid])
 
     def _zoom_to_logged(self, item, _col=0):
         kind, feat = item.data(0, Qt.ItemDataRole.UserRole)
@@ -773,10 +888,12 @@ class HorusDock(QDockWidget):
         counts = self.store.today(day)
         with open(os.path.splitext(path)[0] + "_summary.csv", "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
-            w.writerow(["date", "editor", "grid", "buildings", "roads"])
+            w.writerow(["date", "editor", "grid", "buildings edited", "roads edited", "buildings in grid"])
+            inside = {cell.label: cell.buildings for cell, _g in self.cells}
             for grid, n in sorted(self.store.by_grid(day).items()):
-                w.writerow([day, self.settings.editor, grid or "outside the grid", n.get(BUILDING, 0), n.get(ROAD, 0)])
-            w.writerow([day, self.settings.editor, "TOTAL", counts[BUILDING]["edited"], counts[ROAD]["edited"]])
+                w.writerow([day, self.settings.editor, grid or "outside the grid", n.get(BUILDING, 0), n.get(ROAD, 0),
+                            inside.get(grid, "")])
+            w.writerow([day, self.settings.editor, "TOTAL", counts[BUILDING]["edited"], counts[ROAD]["edited"], ""])
         self.push("Report saved: %d saved edits today (%s)" % (len(rows), path), 3)
 
     # ================================================================ lifecycle
@@ -800,6 +917,14 @@ class HorusDock(QDockWidget):
         self.live.stop()
         self.earth.cleanup()
         self.work.watch(None, None)
+        self._clock.stop()
+        self._recount.stop()
+        for sig, slot in self._grid_wiring:
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        self._grid_wiring = []
         if self._grid_watch is not None:
             try:
                 self._grid_watch.selectionChanged.disconnect(self._grid_selection_changed)

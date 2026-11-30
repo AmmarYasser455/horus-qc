@@ -201,8 +201,10 @@ class UiTest(unittest.TestCase):
         self.assertIn("Buildings: 0 new · 1 changed", d.lbl_stats.text())
         self.assertIn("Roads: 0 new · 0 changed · 1 deleted", d.lbl_stats.text())
         self.assertEqual(d.pb_today.value(), 1)
-        cells = {d.by_grid.topLevelItem(i).text(0) for i in range(d.by_grid.topLevelItemCount())}
-        self.assertEqual(cells, {"cell", "outside the grid"})
+        # the fixture grid has no date field: the grid on the map view is listed, its buildings counted
+        rows = [[d.grids.topLevelItem(i).text(c) for c in range(5)] for i in range(d.grids.topLevelItemCount())]
+        self.assertEqual(rows, [["cell", str(cells_inside(self.b)), "1", str(cells_inside(self.b) - 1), ""]])
+        self.assertIn("No date field", d.lbl_grid_fields.text())
         d._zoom_to_logged(d.log.topLevelItem(1))
         self.assertEqual(self.b.selectedFeatureIds(), [fid_of(self.b, "clean")])
         out = os.path.join(tempfile.mkdtemp(), "r.csv")
@@ -211,6 +213,51 @@ class UiTest(unittest.TestCase):
             self.assertIn("changed", fh.read())
         with open(out.replace(".csv", "_summary.csv"), encoding="utf-8-sig") as fh:
             self.assertIn("TOTAL", fh.read())
+
+    def test_your_grids_from_the_daily_grid_table(self):
+        import datetime
+
+        from qgis.PyQt.QtCore import QDateTime
+        from qgis.core import QgsVectorLayer
+
+        d = self.dock
+        grids = QgsVectorLayer("Polygon?crs=EPSG:32636&field=grid_no:integer&field=assigned:datetime"
+                               "&field=buildings:integer", "today grids", "memory")
+        now = QDateTime.currentDateTime()
+        rows = ((7, now.addSecs(-3600), 640, "POLYGON((-250 -50, 950 -50, 950 50, -250 50, -250 -50))"),
+                (8, now.addSecs(-3 * 86400), 500, "POLYGON((0 150, 100 150, 100 250, 0 250, 0 150))"))
+        feats = []
+        for no, when, count, wkt in rows:
+            f = QgsFeature(grids.fields())
+            f.setAttributes([no, when, count])
+            f.setGeometry(QgsGeometry.fromWkt(wkt))
+            feats.append(f)
+        grids.dataProvider().addFeatures(feats)
+        QgsProject.instance().addMapLayer(grids)
+        d.cb_grid.setLayer(grids)
+        table = lambda: [[d.grids.topLevelItem(i).text(c) for c in range(5)]  # noqa: E731
+                         for i in range(d.grids.topLevelItemCount())]
+        self.assertEqual([r[:4] for r in table()], [["7", "640", "0", "640"]])  # grid 8 is three days old
+        self.assertRegex(table()[0][4], r"^22 h 5\d min$|^23 h 00 min$")
+        self.assertIn("buildings: buildings", d.lbl_grid_fields.text())
+        # saved edits inside grid 7 count as edited
+        self.b.startEditing()
+        for label in ("clean", "dup_a"):
+            fid = fid_of(self.b, label)
+            g = QgsGeometry(self.b.getFeature(fid).geometry())
+            g.translate(0.5, 0)
+            self.b.changeGeometry(fid, g)
+        self.assertTrue(self.b.commitChanges())
+        self.assertEqual([r[:4] for r in table()], [["7", "640", "2", "638"]])
+        newest = self.dock.store.edits_on(datetime.date.today().isoformat())[:2]  # this test's two saved edits
+        self.assertEqual([r[6] for r in newest], ["7", "7"])  # logged with the grid's ID
+        # the daily table changes: Horus follows it by itself
+        grids.startEditing()
+        grids.changeAttributeValue(1, 2, 700)
+        self.assertTrue(wait_for(lambda: table() and table()[0][1] == "700", 5))
+        grids.rollBack()
+        d._zoom_to_grid(d.grids.topLevelItem(0))
+        self.assertEqual(grids.selectedFeatureIds(), [1])
 
     def test_grid_done_button(self):
         d = self.dock
@@ -273,6 +320,12 @@ class UiTest(unittest.TestCase):
         self.assertTrue(self.dock.chk_live.isChecked())
         self.plugin.act_live.trigger()
         self.assertFalse(self.dock.settings.live_check)
+
+
+def cells_inside(buildings):
+    """Buildings whose centre lies in the fixture grid cell."""
+    cell = QgsGeometry.fromWkt(GRID["cell"])
+    return sum(1 for f in buildings.getFeatures() if cell.intersects(f.geometry().pointOnSurface()))
 
 
 if __name__ == "__main__":

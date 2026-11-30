@@ -5,7 +5,7 @@
     <about>Horus QC helps teams that digitise buildings and roads from satellite imagery, grid by grid.
 
 1 Check: topology problems in your grid (22 checks, measured in metres): duplicates, buildings inside or overlapping each other, slivers and hairline gaps on shared walls, buildings on roads or across the grid edge, broken outlines, roads on top of each other, roads that stop short of or run past a junction, dead ends and roads cut off from the network. Turn on Live and the list follows your edits: problems in what you change appear by themselves, no need to press Check. Problems are grouped by type; click one to zoom to it and read what to do.
-2 Edit log: every saved edit to your buildings and roads, with its time and grid cell, a daily target, finished grids and a CSV report. Only saved edits count, so undone work never does.
+2 Edit log: every saved edit to your buildings and roads, with its time and grid, a daily target, finished grids and a CSV report. Only saved edits count, so undone work never does. Your grids lists the grids handed out to you today from your grid table (ID, date, number of buildings), with the buildings you edited, the buildings left and the time left before each grid expires.
 
 Google Earth Pro can follow the QGIS map (experimental). Everything runs on your computer: Horus never changes your tables and never saves edits for you.
 

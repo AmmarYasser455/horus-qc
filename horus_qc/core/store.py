@@ -152,6 +152,12 @@ class LocalStore:
                          "edited": len(added | changed | deleted)}
         return out
 
+    def edited_in_grid(self, grid, since=""):
+        """Different buildings edited in grid cell ``grid`` since ``since`` ('YYYY-MM-DD HH:MM:SS', '' = ever)."""
+        rows = self._rows("SELECT COUNT(DISTINCT layer || '|' || feat) FROM edits WHERE kind=? AND grid=? AND time>=?",
+                          (BUILDING, grid, since))
+        return rows[0][0] if rows else 0
+
     def by_grid(self, day):
         """{grid label: {building: n, road: n}} of different features edited that day."""
         seen = {}

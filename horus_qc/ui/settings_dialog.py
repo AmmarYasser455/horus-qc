@@ -1,6 +1,7 @@
 """The ⚙ Settings window: every option and threshold, out of the way of the main panel."""
 
 from qgis.PyQt.QtCore import Qt
+from qgis.gui import QgsFieldComboBox
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -68,6 +69,34 @@ class SettingsDialog(QDialog):
         note.setStyleSheet("color: gray;")
         f.addRow(note)
         lay.addWidget(you)
+
+        # ---------------------------------------------------------- your grids
+        gb = QGroupBox("Your grids")
+        g = QFormLayout(gb)
+        grid = dock.grid()
+        auto_id, auto_date, auto_count = dock.grid_fields()
+        self.cb_id = QgsFieldComboBox()
+        self.cb_date = QgsFieldComboBox()
+        self.cb_count = QgsFieldComboBox()
+        for combo, attr, auto in ((self.cb_id, "grid_id_field", auto_id), (self.cb_date, "grid_date_field", auto_date),
+                                  (self.cb_count, "grid_count_field", auto_count)):
+            combo.setAllowEmptyFieldName(True)
+            combo.setLayer(grid)
+            combo.setField(getattr(self.s, attr))
+            combo.setToolTip("Blank: Horus picks it from the field names%s" % (" (now: %s)" % auto if auto else ""))
+            combo.fieldChanged.connect(lambda name, a=attr: self._set(a, name))
+        g.addRow("Grid ID field", self.cb_id)
+        g.addRow("Date field", self.cb_date)
+        g.addRow("Buildings count field", self.cb_count)
+        self.sp_hours = self._dbl(self.s.grid_hours, 1, 240, 1, " h", lambda v: self._set("grid_hours", float(v)), 0)
+        g.addRow("A grid expires after", self.sp_hours)
+        hint = QLabel("Blank fields are picked from their names (id, no, grid… date, تاريخ… buildings, count, عدد…). "
+                      "A date without a time starts at midnight. Without a count field Horus counts the buildings "
+                      "inside each grid.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray;")
+        g.addRow(hint)
+        lay.addWidget(gb)
 
         # ---------------------------------------------------------- checks
         ck = QGroupBox("Which problems to look for")
@@ -157,4 +186,8 @@ class SettingsDialog(QDialog):
         self.chk_live.setChecked(d.live_check)
         self.sp_target.setValue(d.daily_target)
         self.sp_grids.setValue(d.grid_target)
+        self.sp_hours.setValue(d.grid_hours)
+        self.cb_id.setField(d.grid_id_field)
+        self.cb_date.setField(d.grid_date_field)
+        self.cb_count.setField(d.grid_count_field)
         self.cb_counts.setCurrentIndex(max(0, self.cb_counts.findData(d.target_counts)))

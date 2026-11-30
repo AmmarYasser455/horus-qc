@@ -6,7 +6,8 @@ Horus now does three things: topology checks, an edit log and Google Earth.
 
 ### Added
 - **Live checks** (tick *Live* on the Check tab): a moment after each edit, the buildings and roads you changed, and the buildings next to a changed road, are checked again and the problem list updates by itself. The map stays where you are editing. Deleted features take their problems with them, undo brings them back, and new features keep their problems after saving. Every check runs live except *Road not connected to network*, which needs the whole network (press Check for it).
-- **Edit log** tab: every saved edit to your buildings **and roads**, with its time, your name and its grid cell (the grid layer's display name); counts per grid cell; the daily target can count buildings or buildings and roads; *Grid done* uses the selected cell or the one at the map centre; double-click an edit to zoom to it; CSV report with a per-grid summary.
+- **Edit log** tab: every saved edit to your buildings **and roads**, with its time, your name and its grid's ID; the daily target can count buildings or buildings and roads; *Grid done* uses the selected cell or the one at the map centre; double-click an edit to zoom to it; CSV report with a per-grid summary.
+- **Your grids** (Edit log tab): the grids handed out in the last 24 hours, read from the grid layer's ID, date and buildings-count fields, with buildings, buildings you edited, buildings left and time left before the grid expires. It updates by itself; expired grids stay listed in grey for a day. Fields are found by their names or chosen in Settings; without a count field Horus counts the buildings whose centre lies in each grid, once per building.
 - **Google Earth** button at the top of the panel (also in the Vector › Horus QC menu, where you can give it a shortcut). A *Live checks on/off* menu action too.
 - *Ignore* now also hides a pair problem when a live check reports it on the other feature of the pair.
 

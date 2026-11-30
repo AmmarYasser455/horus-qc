@@ -45,6 +45,11 @@ class QcSettings:
     daily_target: int = 600
     target_counts: str = "buildings"  # buildings | all
     grid_target: int = 0
+    # your grids: blank field names are detected from the grid layer
+    grid_id_field: str = ""
+    grid_date_field: str = ""
+    grid_count_field: str = ""
+    grid_hours: float = 24.0
     # problems appear in the list while you edit
     live_check: bool = False
     enabled_checks: set = field(default_factory=lambda: set(DEFAULT_ENABLED))

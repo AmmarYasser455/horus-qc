@@ -77,11 +77,19 @@ Every time you **save** your edits, Horus logs each building and road you added,
 
 - **Today** shows your progress towards the daily target (buildings, or buildings and roads, in ⚙ Settings), new / changed / deleted buildings and roads, and finished grids. **Grid done** counts the selected grid cell, or the one at the map centre (press again to undo).
 - **Saved edits today** lists every edit, newest first. Double-click one to zoom to it.
-- **By grid cell** shows how many buildings and roads you edited in each cell.
-- **Export today's report** writes a CSV of the edits and a summary per grid cell.
+- **Your grids** lists the grids handed out to you in the last 24 hours, soonest to expire first:
+
+  | Grid | Buildings | Edited | Left | Time left |
+  |---|---|---|---|---|
+  | the grid's ID | its number of buildings, from the grid table | different buildings you saved in it since it was handed out | Buildings − Edited | until it expires (24 hours after its date) |
+
+  It updates by itself when you save, when the grid table changes and every minute. Expired grids stay listed in grey for a day. Double-click a grid to zoom to it.
+
+  Horus finds the **ID**, **date** and **buildings count** fields of your grid layer by their names (for example `grid_no`, `date` / `تاريخ`, `buildings` / `عدد_المباني`); pick them yourself in ⚙ Settings › *Your grids* if needed, and change the 24 hours there too. A date without a time starts at midnight. If the grid table has no count, Horus counts the buildings whose centre lies in the grid. If it has no date field, the grids on the map view are listed.
+- **Export today's report** writes a CSV of the edits and a summary per grid (buildings and roads edited, buildings in the grid).
 
 ### ⚙ Settings
-Your name, the daily target, live checks, which problems to look for, and every threshold. You only need it to tune Horus to your project.
+Your name, the daily target, live checks, your grid layer's ID / date / buildings fields and how long a grid lasts, which problems to look for, and every threshold. You only need it to tune Horus to your project.
 
 ### Google Earth Pro (experimental)
 Open Google Earth Pro yourself first, then press **Google Earth** at the top of the panel: Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position. You can give it a keyboard shortcut: **Settings › Keyboard Shortcuts**, search *Horus*.
