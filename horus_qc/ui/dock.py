@@ -1,4 +1,4 @@
-"""The Horus QC panel: two simple tabs (1 Check, 2 Review) and a ⚙ Settings window."""
+"""The Horus QC panel: 1 Check (topology problems, live while you edit), 2 Edit log, Google Earth, ⚙ Settings."""
 
 import csv
 import html
@@ -8,6 +8,7 @@ import os
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPixmap
 from qgis.PyQt.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDockWidget,
     QFileDialog,
@@ -28,6 +29,10 @@ from qgis.PyQt.QtWidgets import (
 )
 from qgis.core import (
     QgsApplication,
+    QgsCoordinateTransform,
+    QgsExpression,
+    QgsFeatureRequest,
+    QgsGeometry,
     QgsProject,
     QgsTask,
     QgsVectorFileWriter,
@@ -36,28 +41,25 @@ from qgis.core import (
 from qgis.gui import QgsMapLayerComboBox
 
 from ..compat import GEOM_LINE, GEOM_POLYGON, MSG_CRITICAL, MSG_INFO, MSG_SUCCESS, MSG_WARNING, layer_filter
-from ..core.catalog import CHECKS, CRITICAL, HIGH, LOW, MEDIUM, SEVERITY_COLORS, SEVERITY_RANK
+from ..core.catalog import CHECKS, CRITICAL, HIGH, LIVE_CHECKS, LOW, MEDIUM, SEVERITY_COLORS, SEVERITY_RANK
 from ..core.engine import Cancelled, run_job
 from ..core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED, SCOPE_SELECTED, ScopeError, build_job
-from ..core.review import APPROVED, FLAGGED, today_text
-from ..core.store import LocalStore, keys_for, layer_identity
-from ..core.worklog import WorkTracker
 from ..core.settings import QcSettings
+from ..core.store import ADDED, BUILDING, CHANGED, DELETED, ROAD, LocalStore, keys_for, layer_identity
+from ..core.worklog import WorkTracker, today_text
 from .earth import EarthSync
 from .live import LiveChecker
 from .markers import ErrorLayer, Highlighter, zoom_to
-from .review import ReviewController, describe_vector
 
 PROJECT_SCOPE = "horus_qc"
 IGNORED_KEY = "ignored"
-REFERENCE_KEY = "reference_layer"
 LEVELS = {0: MSG_INFO, 1: MSG_WARNING, 2: MSG_CRITICAL, 3: MSG_SUCCESS}
 KEYWORDS = {
     "buildings": ("build", "bldg", "footprint", "house", "مبان", "مبنى"),
     "roads": ("road", "street", "way", "track", "طرق", "شارع"),
     "grid": ("grid", "zone", "block", "tile", "sheet", "cell", "شبك"),
 }
-# footprints to compare with, never the layer being edited
+# footprints to compare with (Open Buildings, Overture…) are never picked as the layer you edit
 REFERENCE_NAMES = ("open_build", "open build", "openbuild", "overture", "reference", "مرجع")
 AREA_AUTO = "auto"
 AREA_CHOICES = [
@@ -67,6 +69,8 @@ AREA_CHOICES = [
     (SCOPE_SELECTED, "Selected features"),
     (SCOPE_ALL, "Whole layer"),
 ]
+ACTION_LABELS = {ADDED: "new", CHANGED: "changed", DELETED: "deleted"}
+KIND_LABELS = {BUILDING: "Building", ROAD: "Road"}
 BIG_BUTTON = "QPushButton { font-weight: bold; font-size: 11pt; padding: 8px; }"
 
 
@@ -89,6 +93,10 @@ def _task_fn(task, job):
         return None
 
 
+def _sort_key(e):
+    return SEVERITY_RANK[e.severity], e.check, e.layer_name, e.fid
+
+
 class HorusDock(QDockWidget):
     def __init__(self, iface, plugin_dir):
         super().__init__("Horus QC")
@@ -102,52 +110,54 @@ class HorusDock(QDockWidget):
         self.items = {}  # error index -> tree item
         self.groups = {}  # check key -> group tree item
         self.task = None
+        self.area_checked = False  # the list holds a full check, not only live results
         self._grid_watch = None
         self._closed = False
         self.store = LocalStore()
-        self.work = WorkTracker(self.store)
+        self.work = WorkTracker(self.store, lambda: self.settings.editor)
         self.error_layer = ErrorLayer()
         self.hl = Highlighter(self.canvas)
-        self.review = ReviewController(iface, self.hl, lambda: self.settings, self.store)
         self.earth = EarthSync(self.canvas)
-        self.live = LiveChecker(iface, self.hl, lambda: self.settings, self.ignored_keys)
+        self.live = LiveChecker(iface, lambda: self.settings, self.ignored_keys, self._live_area)
 
         root = QWidget()
         lay = QVBoxLayout(root)
         lay.setContentsMargins(6, 6, 6, 6)
         top = QHBoxLayout()
         title = QLabel("<b style='font-size:12pt'>Horus QC</b>")
+        self.btn_earth = QToolButton()
+        self.btn_earth.setText("Google Earth")
+        self.btn_earth.setCheckable(True)
+        self.btn_earth.setToolTip("Google Earth Pro moves with the QGIS map. While the map stands still you can pan it "
+                                  "and use its history. Closed it? Vector › Horus QC › Reopen Google Earth.")
+        self.btn_earth.toggled.connect(lambda on: self.earth.set_on(on))
         self.btn_settings = QToolButton()
         self.btn_settings.setText("⚙ Settings")
-        self.btn_settings.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.btn_settings.clicked.connect(self.open_settings)
         top.addWidget(title)
         top.addStretch(1)
+        top.addWidget(self.btn_earth)
         top.addWidget(self.btn_settings)
         lay.addLayout(top)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_check_tab(), "1  Check")
-        self.tabs.addTab(self._build_review_tab(), "2  Review")
+        self.tabs.addTab(self._build_log_tab(), "2  Edit log")
         lay.addWidget(self.tabs, 1)
         self.setWidget(root)
 
-        self.review.changed.connect(self.refresh)
-        self.review.message.connect(lambda text, lvl: self.push(text, lvl))
-        self.review.error_nav.connect(self.step_error)
-        self.review.check_now.connect(lambda fid: fid is not None and self.live.check_now({fid}))
-        self.review.tool_toggled.connect(self._on_tool_toggled)
-        self.review.earth_key.connect(lambda: self.earth.set_on(not self.earth.on))
         self.earth.toggled.connect(self._on_earth)
         self.earth.message.connect(lambda text, lvl: self.push(text, lvl, 8))
-        self.work.saved.connect(self._on_saved)
+        self.live.updated.connect(self.merge_live)
+        self.work.saved.connect(self.refresh)
         QgsProject.instance().cleared.connect(self._on_project_cleared)
         QgsProject.instance().readProject.connect(self._on_read_project)
 
         self._autodetect_layers()
         self._layers_changed()
         if not self.store.persistent:
-            self.push("Review marks can't be saved on this computer and last until QGIS closes: %s" % self.store.error, 1, 10)
+            self.push("The edit log can't be saved on this computer and lasts until QGIS closes: %s"
+                      % self.store.error, 1, 10)
 
     # ================================================================ helpers
     def push(self, text, level=0, duration=5):
@@ -161,14 +171,6 @@ class HorusDock(QDockWidget):
 
     def grid(self):
         return self.cb_grid.currentLayer()
-
-    def reference(self):
-        raw, _ok = QgsProject.instance().readEntry(PROJECT_SCOPE, REFERENCE_KEY, "")
-        lyr = QgsProject.instance().mapLayer(raw) if raw else None
-        return lyr if lyr is not None and lyr is not self.buildings() else None
-
-    def set_reference(self, layer):
-        QgsProject.instance().writeEntry(PROJECT_SCOPE, REFERENCE_KEY, layer.id() if layer is not None else "")
 
     def ignored_keys(self):
         raw, _ok = QgsProject.instance().readEntry(PROJECT_SCOPE, IGNORED_KEY, "")
@@ -189,6 +191,13 @@ class HorusDock(QDockWidget):
             return SCOPE_GRID_SELECTED
         return SCOPE_EXTENT
 
+    def _live_area(self):
+        """The selected grid cells while working grid by grid: roads cut at their border aren't dead ends."""
+        grid = self.grid()
+        if grid is None or self.current_scope() != SCOPE_GRID_SELECTED:
+            return []
+        return [QgsGeometry(f.geometry()) for f in grid.getSelectedFeatures() if f.hasGeometry()]
+
     def _area_text(self):
         scope = self.current_scope()
         if scope == SCOPE_GRID_SELECTED:
@@ -204,7 +213,10 @@ class HorusDock(QDockWidget):
         from ..compat import exec_dialog
         from .settings_dialog import SettingsDialog
 
+        live_before = self.chk_live.isChecked()
         exec_dialog(SettingsDialog(self))
+        if self.settings.live_check != live_before:
+            self.chk_live.setChecked(self.settings.live_check)  # same as ticking it on the panel
         self.refresh()
 
     # ================================================================ 1 Check
@@ -242,11 +254,17 @@ class HorusDock(QDockWidget):
         self.btn_run.setStyleSheet(BIG_BUTTON)
         self.btn_run.clicked.connect(self._run_clicked)
         lay.addWidget(self.btn_run)
+        self.chk_live = QCheckBox("Live: show problems while I edit")
+        self.chk_live.setToolTip("A moment after each edit, the buildings and roads you changed are checked again and the "
+                                 "list below updates by itself. No need to press Check.")
+        self.chk_live.setChecked(self.settings.live_check)
+        self.chk_live.toggled.connect(self.set_live)
+        lay.addWidget(self.chk_live)
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         lay.addWidget(self.progress)
 
-        self.lbl_summary = QLabel("Press Check to look for problems.")
+        self.lbl_summary = QLabel()
         self.lbl_summary.setWordWrap(True)
         lay.addWidget(self.lbl_summary)
 
@@ -278,6 +296,7 @@ class HorusDock(QDockWidget):
         self.btn_export.setFlat(True)
         self.btn_export.clicked.connect(self.export_errors)
         lay.addWidget(self.btn_export, 0, Qt.AlignmentFlag.AlignRight)
+        self._update_summary()
         self._update_buttons()
         return w
 
@@ -311,13 +330,52 @@ class HorusDock(QDockWidget):
         self._grid_watch = self.grid()
         if self._grid_watch is not None:
             self._grid_watch.selectionChanged.connect(self._grid_selection_changed)
-        self.review.set_layers(self.buildings(), self.grid())
         self.live.watch(self.buildings(), self.roads(), self.grid())
-        self.work.watch(self.buildings())
+        self.work.watch(self.buildings(), self.roads(), self.grid())
         self.refresh()
 
     def _grid_selection_changed(self, *_):
         self.refresh()
+
+    # ---------------------------------------------------------------- live
+    def set_live(self, on):
+        self.settings.live_check = bool(on)
+        self.settings.save()
+        if on:
+            self.push("Live checks on: problems in what you edit appear in the list by themselves.", 0, 4)
+            if not self.area_checked and self.task is None:
+                self.run_checks(quiet=True)  # start from the problems already in your area
+        self._update_summary()
+
+    def merge_live(self, checked, errors, gone):
+        """Replace the problems of re-checked or deleted features with the live results."""
+        def stale(e):
+            own = checked.get(e.layer_id, set())
+            if e.fid in gone.get(e.layer_id, ()):
+                return True
+            other = e.other_layer_id or e.layer_id
+            if e.fid2 is not None and e.fid2 in gone.get(other, ()):
+                return True
+            if e.check not in LIVE_CHECKS:  # whole-network results stay until the next Check
+                return False
+            return e.fid in own or (e.fid2 is not None and e.fid2 in checked.get(other, ()))
+
+        kept = [e for e in self.errors if not stale(e)]
+        before = {k for e in self.errors if e.status == "open" for k in e.keys}
+        known = {k for e in kept for k in e.keys}
+        fresh = [e for e in errors if not any(k in known for k in e.keys)]
+        new = [e for e in fresh if not any(k in before for k in e.keys)]
+        self.set_errors(sorted(kept + fresh, key=_sort_key), select_first=False)
+        if new:
+            self._announce(new)
+
+    def _announce(self, new):
+        layers = {lyr.id(): lyr for lyr in (self.buildings(), self.roads()) if lyr is not None}
+        self.hl.flash([(e.geometry, layers[e.layer_id].crs()) for e in new
+                       if e.layer_id in layers and e.geometry is not None and not e.geometry.isNull()])
+        lines = ["%s (#%s)" % (CHECKS[e.check].title, e.fid) for e in new[:3]]
+        more = " (+%d more)" % (len(new) - 3) if len(new) > 3 else ""
+        self.push("New problem: " + " · ".join(lines) + more, 1, 6)
 
     # ---------------------------------------------------------------- run
     def _run_clicked(self):
@@ -326,19 +384,20 @@ class HorusDock(QDockWidget):
         else:
             self.run_checks()
 
-    def run_checks(self):
+    def run_checks(self, quiet=False):
         if self.task is not None:
             return
         try:
             job = build_job(self.settings, self.buildings(), self.roads(), self.grid(),
-                            self.current_scope(), self.canvas, ignored=self.ignored_keys(),
-                            reference=self.reference())
+                            self.current_scope(), self.canvas, ignored=self.ignored_keys())
         except ScopeError as e:
-            self.push(str(e), 1)
+            if not quiet:
+                self.push(str(e), 1)
             return
         n = (len(job.buildings.scope) if job.buildings else 0) + (len(job.roads.scope) if job.roads else 0)
         if n == 0:
-            self.push("Nothing to check here. Zoom to your area or select your grid cell.", 1)
+            if not quiet:
+                self.push("Nothing to check here. Zoom to your area or select your grid cell.", 1)
             return
         self.progress.setValue(0)
         self.progress.setVisible(True)
@@ -359,12 +418,15 @@ class HorusDock(QDockWidget):
         if result is None:
             self.lbl_summary.setText("Check stopped.")
             return
+        self.area_checked = True
         self.set_errors(result)
 
     # ---------------------------------------------------------------- results list
-    def set_errors(self, errors):
+    def set_errors(self, errors, select_first=True):
+        """Show ``errors``. Live updates keep the selected problem and never move the map."""
+        _i, current = self.selected_error()
+        current_keys = set(current.keys) if current is not None else set()
         self.errors = errors
-        self.hl._drop(self.hl.error_bands)
         self.error_layer.rebuild(errors, self.canvas.mapSettings().destinationCrs())
         self.tree.blockSignals(True)
         self.tree.clear()
@@ -392,12 +454,19 @@ class HorusDock(QDockWidget):
                 self.items[i] = it
                 self.order.append(i)
             self._label_group(check)
+        keep = next((i for i in self.order if current_keys & set(errors[i].keys)), None)
+        if keep is not None:
+            self._select(keep)  # signals are blocked: the map stays where you are editing
+            self.hl.show_error(errors[keep])
+            self._show_guidance(errors[keep])
         self.tree.blockSignals(False)
         self._update_summary()
-        if self.order:
+        if select_first and self.order:
             self._select(self.order[0])
-        else:
-            self.guide.setHtml("<p style='color:#2e7d32'><b>No problems found.</b></p>")
+        elif keep is None:
+            self.hl._drop(self.hl.error_bands)
+            self.guide.setHtml("<p style='color:#2e7d32'><b>No problems found.</b></p>" if not self.order else
+                               "<p style='color:gray'>Click a problem to zoom to it and see what to do.</p>")
         self._update_buttons()
 
     def _label_group(self, check):
@@ -407,23 +476,31 @@ class HorusDock(QDockWidget):
 
     def _update_summary(self):
         open_errs = [e for e in self.errors if e.status == "open"]
+        live = self.settings.live_check
         if not open_errs:
-            self.lbl_summary.setText("<b style='color:#2e7d32'>✔ No problems found.</b>")
+            if self.area_checked:
+                text = "<b style='color:#2e7d32'>✔ No problems found.</b>"
+            elif live:
+                text = "Live checks are on: problems in what you edit appear here."
+            else:
+                text = "Press Check to look for problems, or turn on Live."
+            self.lbl_summary.setText(text)
             return
         parts = []
         for sev in (CRITICAL, HIGH, MEDIUM, LOW):
             n = sum(1 for e in open_errs if e.severity == sev)
             if n:
                 parts.append("<span style='color:%s'>●</span> %d %s" % (SEVERITY_COLORS[sev], n, sev))
-        self.lbl_summary.setText("<b>%d problem%s</b> &nbsp; %s" % (
-            len(open_errs), "" if len(open_errs) == 1 else "s", " &nbsp;".join(parts)))
+        where = "" if self.area_checked else " in what you edited"
+        self.lbl_summary.setText("<b>%d problem%s%s</b> &nbsp; %s" % (
+            len(open_errs), "" if len(open_errs) == 1 else "s", where, " &nbsp;".join(parts)))
 
     def selected_error(self):
         items = self.tree.selectedItems()
         if not items:
             return None, None
         i = items[0].data(0, Qt.ItemDataRole.UserRole)
-        if i is None:
+        if i is None or i >= len(self.errors):
             return None, None
         return i, self.errors[i]
 
@@ -437,7 +514,7 @@ class HorusDock(QDockWidget):
 
     def _on_item_selected(self):
         self._update_buttons()
-        i, err = self.selected_error()
+        _i, err = self.selected_error()
         if err is None:
             items = self.tree.selectedItems()
             if items and items[0].childCount():
@@ -546,15 +623,14 @@ class HorusDock(QDockWidget):
         if int(getattr(res[0], "value", res[0])) != 0:
             raise RuntimeError(res[1])
 
-    # ================================================================ 2 Review
-    def _build_review_tab(self):
+    # ================================================================ 2 Edit log
+    def _build_log_tab(self):
         w = QWidget()
         lay = QVBoxLayout(w)
 
         day = QGroupBox("Today")
         dl = QVBoxLayout(day)
         self.pb_today = QProgressBar()
-        self.pb_today.setFormat("%v / %m buildings")
         self.lbl_stats = QLabel()
         self.lbl_stats.setWordWrap(True)
         dl.addWidget(self.pb_today)
@@ -562,60 +638,34 @@ class HorusDock(QDockWidget):
         gr = QHBoxLayout()
         self.lbl_grids = QLabel()
         self.btn_grid = QPushButton("Grid done")
-        self.btn_grid.setToolTip("Count the selected grid cell, or the one holding the current building (press again to undo)")
+        self.btn_grid.setToolTip("Count the selected grid cell, or the one at the map centre, as finished "
+                                 "(press again to undo)")
         self.btn_grid.clicked.connect(self.toggle_grid_done)
         gr.addWidget(self.lbl_grids, 1)
         gr.addWidget(self.btn_grid)
         dl.addLayout(gr)
         lay.addWidget(day)
 
-        self.btn_review = QPushButton("▶  Start review")
-        self.btn_review.setCheckable(True)
-        self.btn_review.setStyleSheet(BIG_BUTTON)
-        self.btn_review.toggled.connect(self._toggle_review)
-        lay.addWidget(self.btn_review)
-        self.lbl_pos = QLabel()
-        self.lbl_pos.setStyleSheet("color: gray;")
-        self.lbl_pos.setWordWrap(True)
-        lay.addWidget(self.lbl_pos)
+        lay.addWidget(QLabel("<b>Saved edits today</b>"))
+        self.log = QTreeWidget()
+        self.log.setHeaderLabels(["Time", "Feature", "Edit", "Grid"])
+        self.log.setRootIsDecorated(False)
+        self.log.setAlternatingRowColors(True)
+        self.log.setToolTip("Every saved edit to your buildings and roads. Double-click one to zoom to it.")
+        self.log.itemDoubleClicked.connect(self._zoom_to_logged)
+        lay.addWidget(self.log, 2)
 
-        lean = QGroupBox("Lean (roof → base)")
-        ll = QVBoxLayout(lean)
-        self.lbl_vector = QLabel()
-        self.lbl_vector.setWordWrap(True)
-        self.btn_pick = QPushButton("Pick the lean  (K)")
-        self.btn_pick.setToolTip("Click a roof corner, then the same corner at the base of the building")
-        self.btn_pick.clicked.connect(self.review.start_pick)
-        ll.addWidget(self.lbl_vector)
-        ll.addWidget(self.btn_pick)
-        lay.addWidget(lean)
+        lay.addWidget(QLabel("<b>By grid cell</b>"))
+        self.by_grid = QTreeWidget()
+        self.by_grid.setHeaderLabels(["Grid cell", "Buildings", "Roads"])
+        self.by_grid.setRootIsDecorated(False)
+        lay.addWidget(self.by_grid, 1)
 
-        self.btn_earth = QPushButton("Google Earth follows the map  (J)")
-        self.btn_earth.setCheckable(True)
-        self.btn_earth.setToolTip("Google Earth Pro moves with the QGIS map. While the map stands still you can pan it "
-                                  "and use its history. Closed it? Vector › Horus QC › Reopen Google Earth.")
-        self.btn_earth.toggled.connect(lambda on: self.earth.set_on(on))
-        lay.addWidget(self.btn_earth)
-
-        keys = QLabel(
-            "<table cellspacing=4>"
-            "<tr><td><b>A</b></td><td>approve → next &nbsp;(Shift = whole group)</td></tr>"
-            "<tr><td><b>S / D</b></td><td>skip / back</td></tr>"
-            "<tr><td><b>F</b></td><td>flag a problem → next</td></tr>"
-            "<tr><td><b>G</b></td><td>group similar neighbours &nbsp;(again = more, Shift = none)</td></tr>"
-            "<tr><td><b>H</b></td><td>same move again</td></tr>"
-            "<tr><td><b>J / K / L</b></td><td>Google Earth / pick the lean / remove the mark</td></tr>"
-            "<tr><td><b>1–9</b></td><td>move to base (number of floors)</td></tr>"
-            "<tr><td><b>Arrows</b></td><td>small move &nbsp;(Shift = bigger)</td></tr>"
-            "<tr><td><b>Ctrl+Z</b></td><td>undo a move</td></tr>"
-            "</table>")
-        keys.setStyleSheet("background: palette(base); border-radius: 4px; padding: 6px;")
-        lay.addWidget(keys)
-        hint = QLabel("Click the map once after starting so it receives your keys. During review they win over QGIS shortcuts.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: gray;")
-        lay.addWidget(hint)
-        lay.addStretch(1)
+        note = QLabel("Only saved edits count, so undone or discarded work never does. The log stays in a private "
+                      "file on this computer.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        lay.addWidget(note)
 
         b_rep = QPushButton("Export today's report…")
         b_rep.setFlat(True)
@@ -628,19 +678,17 @@ class HorusDock(QDockWidget):
         self.btn_earth.setChecked(on)
         self.btn_earth.blockSignals(False)
 
-    def _on_saved(self):
-        self.review.reload_status()
-        self.refresh()
-
     def _grid_cells(self):
-        """(grid feature ids): the selected cells, else the one holding the current building."""
+        """Grid feature ids: the selected cells, else the one at the map centre."""
         grid = self.grid()
         if grid is None:
             return []
         if grid.selectedFeatureCount():
             return sorted(grid.selectedFeatureIds())
-        _vec, key = self.review.vector_for(self.review.current)
-        return [int(key.rsplit(":", 1)[1])] if self.review.current is not None and key != "default" else []
+        tx = QgsCoordinateTransform(self.canvas.mapSettings().destinationCrs(), grid.crs(), QgsProject.instance())
+        p = QgsGeometry.fromPointXY(tx.transform(self.canvas.center()))
+        req = QgsFeatureRequest().setFilterRect(p.boundingBox()).setNoAttributes()
+        return [f.id() for f in grid.getFeatures(req) if f.hasGeometry() and f.geometry().intersects(p)][:1]
 
     def toggle_grid_done(self):
         fids = self._grid_cells()
@@ -657,113 +705,92 @@ class HorusDock(QDockWidget):
         except Exception as e:
             self.push("Couldn't save it on this computer: %s" % e, 1)
             return
-        left = self.review.remaining()
-        note = " %d buildings in this area aren't reviewed yet." % left if done and left else ""
-        self.push(("%d grid cell%s counted as done." % (len(keys), "" if len(keys) == 1 else "s") if done
-                   else "No longer counted as done.") + note, 1 if note else 3)
+        self.push("%d grid cell%s counted as done." % (len(keys), "" if len(keys) == 1 else "s") if done
+                  else "No longer counted as done.", 3)
         self.refresh()
-
-    def build_queue(self):
-        lyr = self.buildings()
-        if lyr is None:
-            self.push("Choose your buildings layer on the Check tab first.", 1)
-            return 0
-        try:
-            job = build_job(self.settings, lyr, None, self.grid(), self.current_scope(), self.canvas, enabled=set())
-        except ScopeError as e:
-            self.push(str(e), 1)
-            return 0
-        n = self.review.set_queue(sorted(job.buildings.scope))
-        self.refresh()
-        return n
-
-    def start_review(self):
-        lyr = self.buildings()
-        if lyr is None:
-            self.push("Choose your buildings layer on the Check tab first.", 1)
-            return False
-        if not self.build_queue():
-            self.push("No buildings in this area. Zoom to your grid or select your grid cell.", 1)
-            return False
-        self.push("%d buildings to review." % self.review.remaining(), 0, 3)
-        self.review.activate()
-        return True
-
-    def _toggle_review(self, on):
-        if on:
-            if not self.start_review():
-                self._on_tool_toggled(False)
-        else:
-            self.review.deactivate()
-
-    def _on_tool_toggled(self, active):
-        self.btn_review.blockSignals(True)
-        self.btn_review.setChecked(active)
-        self.btn_review.setText("■  Stop review" if active else "▶  Start review")
-        self.btn_review.blockSignals(False)
 
     def refresh(self, *_):
         """Update every label from the current state."""
         self.lbl_area.setText(self._area_text())
-        day = self.store.today(today_text())
+        day = today_text()
+        counts = self.store.today(day)
+        b, r = counts[BUILDING], counts[ROAD]
         target = max(1, self.settings.daily_target)
+        both = self.settings.target_counts == "all"
+        count = b["edited"] + (r["edited"] if both else 0)
         self.pb_today.setMaximum(target)
-        count = day[self.settings.target_counts] if self.settings.target_counts in day else day["worked"]
         self.pb_today.setValue(min(target, count))
-        self.pb_today.setFormat("%d / %d buildings" % (count, target))
-        self.lbl_stats.setText("Reviewed: %d approved · %d flagged<br>Saved edits: %d new · %d changed · %d deleted"
-                               % (day["approved"], day["flagged"], day["added"], day["changed"], day["deleted"]))
+        self.pb_today.setFormat("%d / %d %s" % (count, target, "buildings and roads" if both else "buildings"))
+        self.lbl_stats.setText("Buildings: %d new · %d changed · %d deleted<br>Roads: %d new · %d changed · %d deleted"
+                               % (b[ADDED], b[CHANGED], b[DELETED], r[ADDED], r[CHANGED], r[DELETED]))
         self.lbl_grids.setText("Grids done: %d%s" % (
-            day["grids"], " / %d" % self.settings.grid_target if self.settings.grid_target else ""))
+            counts["grids"], " / %d" % self.settings.grid_target if self.settings.grid_target else ""))
         self.btn_grid.setEnabled(self.grid() is not None)
-        if self.review.queue:
-            pos = self.review.pos + 1 if self.review.pos >= 0 else 0
-            self.lbl_pos.setText("Building %d of %d · %d left" % (pos, len(self.review.queue), self.review.remaining()))
-        else:
-            self.lbl_pos.setText(self._area_text().replace("Will check", "Will review"))
-        vec, _key = self.review.vector_for(self.review.current)
-        self.lbl_vector.setText("<b>%s</b> per floor" % describe_vector(vec) if vec else
-                                "<i>Not set yet. Click the button, then click a roof corner and the same "
-                                "corner at the base.</i>")
+        self._fill_log(day)
+
+    def _fill_log(self, day):
+        self.log.clear()
+        for when, _who, kind, layer_name, feat, action, grid in self.store.edits_on(day):
+            it = QTreeWidgetItem([when[11:16], "%s %s" % (KIND_LABELS.get(kind, kind), _feature_label(feat)),
+                                  ACTION_LABELS.get(action, action), grid])
+            it.setData(0, Qt.ItemDataRole.UserRole, (kind, feat))
+            it.setToolTip(1, layer_name)
+            self.log.addTopLevelItem(it)
+        self.by_grid.clear()
+        for grid, n in sorted(self.store.by_grid(day).items(), key=lambda kv: kv[0] or "￿"):
+            self.by_grid.addTopLevelItem(QTreeWidgetItem(
+                [grid or "outside the grid", str(n.get(BUILDING, 0)), str(n.get(ROAD, 0))]))
+        for tree in (self.log, self.by_grid):
+            for col in range(tree.columnCount()):
+                tree.resizeColumnToContents(col)
+
+    def _zoom_to_logged(self, item, _col=0):
+        kind, feat = item.data(0, Qt.ItemDataRole.UserRole)
+        layer = self.buildings() if kind == BUILDING else self.roads()
+        f = _find_feature(layer, feat) if layer is not None else None
+        if f is None:
+            self.push("That %s isn't in the layer any more (deleted, or another layer is chosen)."
+                      % KIND_LABELS.get(kind, kind).lower(), 1)
+            return
+        zoom_to(self.canvas, f.geometry(), layer.crs())
+        layer.selectByIds([f.id()])
 
     def export_report(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export today's report",
-                                              "horus_review_%s.csv" % today_text(), "CSV (*.csv)")
+                                              "horus_edits_%s.csv" % today_text(), "CSV (*.csv)")
         if path:
             self.write_report(path)
 
     def write_report(self, path):
-        """Today's reviews of this layer and the day's totals, from the private file on this computer."""
+        """Today's saved edits, and the day's totals per grid cell, from the private file on this computer."""
         day = today_text()
-        lyr = self.buildings()
-        rows = self.store.reviewed_on(day, layer_identity(lyr)) if lyr is not None else []
+        rows = self.store.edits_on(day)
         with open(path, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
-            w.writerow(["building", "status", "reviewer", "time"])
-            for _layer, feat, status, who, when in rows:
-                w.writerow([feat.split(":", 1)[1].replace("\x1f", " "), status, who, when])
-        c = self.store.today(day)
+            w.writerow(["time", "editor", "kind", "layer", "feature", "edit", "grid"])
+            for when, who, kind, layer_name, feat, action, grid in reversed(rows):
+                w.writerow([when, who, kind, layer_name, _feature_label(feat), action, grid])
+        counts = self.store.today(day)
         with open(os.path.splitext(path)[0] + "_summary.csv", "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
-            cols = [APPROVED, FLAGGED, "added", "changed", "deleted", "worked", "grids"]
-            w.writerow(["date", "reviewer"] + cols)
-            w.writerow([day, self.settings.reviewer] + [c[k] for k in cols])
-        self.push("Report saved: %d buildings reviewed today (%s)" % (len(rows), path), 3)
+            w.writerow(["date", "editor", "grid", "buildings", "roads"])
+            for grid, n in sorted(self.store.by_grid(day).items()):
+                w.writerow([day, self.settings.editor, grid or "outside the grid", n.get(BUILDING, 0), n.get(ROAD, 0)])
+            w.writerow([day, self.settings.editor, "TOTAL", counts[BUILDING]["edited"], counts[ROAD]["edited"]])
+        self.push("Report saved: %d saved edits today (%s)" % (len(rows), path), 3)
 
     # ================================================================ lifecycle
     def _on_read_project(self, *_):
-        self.review.load_vectors()
         self._autodetect_layers()
         self.refresh()
 
     def _on_project_cleared(self):
         self.errors, self.order, self.items, self.groups = [], [], {}, {}
+        self.area_checked = False
         self.error_layer.layer_id = None
         self.hl.clear()
-        self.review.queue, self.review.pos, self.review.current = [], -1, None
-        self.review.vectors = {}
         self.tree.clear()
-        self.lbl_summary.setText("Press Check to look for problems.")
+        self._update_summary()
         self.refresh()
 
     def cleanup(self):
@@ -772,9 +799,7 @@ class HorusDock(QDockWidget):
             self.task.cancel()
         self.live.stop()
         self.earth.cleanup()
-        self.work.watch(None)
-        self.review.deactivate()
-        self.review.set_layers(None, None)
+        self.work.watch(None, None)
         if self._grid_watch is not None:
             try:
                 self._grid_watch.selectionChanged.disconnect(self._grid_selection_changed)
@@ -789,3 +814,27 @@ class HorusDock(QDockWidget):
                 sig.disconnect(slot)
             except (TypeError, RuntimeError):
                 pass
+
+
+def _feature_label(feat):
+    """'pk:12' -> '12', 'fid:7' -> '#7'."""
+    kind, _sep, value = feat.partition(":")
+    value = value.replace("\x1f", " ")
+    return "#" + value if kind == "fid" else value
+
+
+def _find_feature(layer, feat):
+    kind, _sep, value = feat.partition(":")
+    if kind == "fid":
+        f = layer.getFeature(int(value))
+        return f if f.isValid() and f.hasGeometry() else None
+    if kind != "pk":
+        return None
+    fields = layer.fields()
+    parts = value.split("\x1f")
+    pk = layer.primaryKeyAttributes()
+    if len(pk) != len(parts):
+        return None
+    expr = " AND ".join(QgsExpression.createFieldEqualityExpression(fields.at(i).name(), v)
+                        for i, v in zip(pk, parts))
+    return next((f for f in layer.getFeatures(QgsFeatureRequest().setFilterExpression(expr)) if f.hasGeometry()), None)

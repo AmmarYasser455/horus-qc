@@ -122,8 +122,12 @@ def _layer_data(layer, kind, area_geoms, area_crs, scope, focus=None):
 
 
 def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, canvas=None,
-              enabled=None, ignored=None, focus=None, road_focus=None, reference=None):
-    """Snapshot the layers for ``run_job``. Raises ScopeError with a readable message."""
+              enabled=None, ignored=None, focus=None, road_focus=None, area_cells=None):
+    """Snapshot the layers for ``run_job``. Raises ScopeError with a readable message.
+
+    ``focus`` / ``road_focus`` are the feature ids of a live check; ``edges`` are the
+    work-area grid cells (grid CRS) whose border cuts the data, for live road checks.
+    """
     if buildings is None and roads is None:
         raise ScopeError("Choose a buildings layer and/or a roads layer.")
     if scope in (SCOPE_GRID_SELECTED, SCOPE_GRID_CENTRE) and grid is None and focus is None and road_focus is None:
@@ -166,18 +170,6 @@ def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, 
         else:
             r_data = _layer_data(roads, "road", area_geoms, area_crs, scope)
 
-    ref_data = None
-    if reference is not None and b_data is not None and not live and enabled & {"c_new", "c_removed"}:
-        ref_data = _layer_data(reference, "building", area_geoms, area_crs, scope) if area_geoms else None
-        if ref_data is None:  # whole layer or selection: only the reference around those buildings
-            own = [g for f, g in b_data.geoms.items() if f in b_data.scope and g is not None and not g.isNull()]
-            if own:
-                rect = transformer(buildings.crs(), reference.crs())(QgsGeometry.fromRect(_bbox(own))).boundingBox()
-                geoms = _fetch(reference, expand(rect, metres_to_units(NEIGHBOUR_MARGIN_M, reference.crs())))
-                inside = set() if scope == SCOPE_SELECTED else {
-                    f for f, g in geoms.items() if g is not None and not g.isNull() and rect.contains(g.boundingBox().center())}
-                ref_data = LayerData(reference.id(), reference.name(), reference.crs(), geoms, inside)
-
     # grid cells used by the building-vs-grid checks
     grid_geoms, grid_crs = [], None
     if grid is not None:
@@ -196,6 +188,8 @@ def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, 
     elif edges and area_crs != grid_crs:
         tx = transformer(area_crs, grid_crs)
         edges = [tx(g) for g in edges]
+    if live and area_cells and grid is not None:  # already in the grid CRS
+        edges = [QgsGeometry(g) for g in area_cells if g is not None and not g.isNull()]
 
     ref = b_data or r_data
     extent = _bbox([g for g in ref.geoms.values() if g is not None and not g.isNull()]) if ref.geoms else QgsRectangle()
@@ -212,12 +206,16 @@ def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, 
         grid_geoms=grid_geoms,
         edge_geoms=edges,
         ignored=set(ignored or ()),
-        reference=ref_data,
     )
 
 
-def live_check(settings, buildings=None, roads=None, grid=None, building_fids=None, road_fids=None, ignored=None):
-    """Synchronously check just-edited features with the fast 'live' subset of checks."""
+def live_check(settings, buildings=None, roads=None, grid=None, building_fids=None, road_fids=None, ignored=None,
+               area=None):
+    """Synchronously check just-edited features and their neighbours.
+
+    Every enabled check that only needs the features around an edit runs. ``area`` is
+    the work area (grid cells, grid CRS): road ends on its border aren't dead ends.
+    """
     enabled = set(settings.enabled_checks) & LIVE_CHECKS
     if not building_fids:
         enabled -= {c.key for c in BUILDING_CHECKS}
@@ -227,7 +225,7 @@ def live_check(settings, buildings=None, roads=None, grid=None, building_fids=No
         return []
     job = build_job(settings, buildings if building_fids else None, roads, grid, SCOPE_ALL, None,
                     enabled=enabled, ignored=ignored, focus=building_fids or None,
-                    road_focus=road_fids or None)
+                    road_focus=road_fids or None, area_cells=area)
     if not building_fids:
         job.buildings = None
     return [e for e in run_job(job) if e.status == "open"]

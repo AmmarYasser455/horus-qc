@@ -106,13 +106,11 @@ class ErrorLayer:
 
 
 class Highlighter:
-    """Rubber bands for the selected error, the review building and flashes."""
+    """Rubber bands for the selected error and for flashes of new problems."""
 
     def __init__(self, canvas):
         self.canvas = canvas
         self.error_bands = []
-        self.current_bands = []
-        self.pick_band = None
 
     # ------------------------------------------------------------- primitives
     def _band(self, geom, crs, color, width=3, fill_alpha=0, dashed=False, icon_size=18):
@@ -148,8 +146,6 @@ class Highlighter:
 
     def clear(self):
         self._drop(self.error_bands)
-        self._drop(self.current_bands)
-        self.clear_pick()
 
     # ------------------------------------------------------------- errors
     def show_error(self, err):
@@ -169,27 +165,6 @@ class Highlighter:
             if err.geometry is not None and not err.geometry.isNull():
                 self.error_bands.append(self._band(err.geometry, layer.crs(), "#ffe600", 4, fill_alpha=110))
         self.error_bands = [b for b in self.error_bands if b is not None]
-
-    # ------------------------------------------------------------- review
-    def show_current(self, layer, fid):
-        self._drop(self.current_bands)
-        if layer is None or fid is None:
-            return
-        f = layer.getFeature(fid)
-        if f.isValid() and f.hasGeometry():
-            rb = self._band(f.geometry(), layer.crs(), "#00e5ff", 3, fill_alpha=35)
-            if rb is not None:
-                self.current_bands.append(rb)
-
-    def show_pick(self, start, end, crs):
-        self.clear_pick()
-        line = QgsGeometry.fromPolylineXY([start, end])
-        self.pick_band = self._band(line, crs, "#00ff6a", 3)
-
-    def clear_pick(self):
-        if self.pick_band is not None:
-            self._drop([self.pick_band])
-            self.pick_band = None
 
     def flash(self, items, ms=4000):
         """Briefly draw (geometry, crs) pairs in red (used by the live check)."""
@@ -216,23 +191,3 @@ def zoom_to(canvas, geom, crs, min_size_m=25.0):
     canvas.setExtent(rect)
     canvas.refresh()
 
-
-def centre_on(canvas, geom, crs, scale=None):
-    """Centre the map on a geometry at a fixed scale, zooming out if it doesn't fit."""
-    if geom is None or geom.isNull():
-        return
-    dest = canvas.mapSettings().destinationCrs()
-    try:
-        rect = _tx(crs, dest).transformBoundingBox(geom.boundingBox())
-    except Exception:
-        return
-    if scale:
-        canvas.setCenter(rect.center())
-        canvas.zoomScale(scale)
-        ext = canvas.extent()
-        if rect.width() > ext.width() * 0.8 or rect.height() > ext.height() * 0.8:
-            zoom_to(canvas, geom, crs)
-            return
-    else:
-        canvas.setCenter(rect.center())
-    canvas.refresh()

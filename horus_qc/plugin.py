@@ -34,17 +34,15 @@ class HorusQcPlugin:
         self.act_run = QAction(self.icon("run.svg"), "Horus QC: Check", self.iface.mainWindow())
         self.act_run.triggered.connect(self.run_checks)
 
-        self.act_review = QAction(self.icon("review.svg"), "Horus QC: Start review", self.iface.mainWindow())
-        self.act_review.setCheckable(True)
-        self.act_review.setToolTip("Review buildings with the keyboard: 1-9 move to base, A approve, F flag")
-        self.act_review.toggled.connect(self.toggle_review)
-
         self.act_earth = QAction("Horus QC: Google Earth on/off", self.iface.mainWindow())
         self.act_earth.triggered.connect(lambda *_: self.ensure_dock().earth.set_on(not self.dock.earth.on))
         self.act_reopen = QAction("Horus QC: Reopen Google Earth", self.iface.mainWindow())
         self.act_reopen.triggered.connect(lambda *_: self.ensure_dock().earth.reopen())
 
-        for act, shortcut in ((self.act_panel, "Ctrl+Alt+H"), (self.act_run, ""), (self.act_review, ""),
+        self.act_live = QAction("Horus QC: Live checks on/off", self.iface.mainWindow())
+        self.act_live.triggered.connect(lambda *_: self.ensure_dock().chk_live.toggle())
+
+        for act, shortcut in ((self.act_panel, "Ctrl+Alt+H"), (self.act_run, ""), (self.act_live, ""),
                               (self.act_earth, ""), (self.act_reopen, "")):
             if not act.icon().isNull():
                 self.toolbar.addAction(act)
@@ -74,7 +72,6 @@ class HorusQcPlugin:
             self.dock = HorusDock(self.iface, self.plugin_dir)
             self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
             self.dock.visibilityChanged.connect(self._dock_visibility)
-            self.dock.review.tool_toggled.connect(self._review_state)
         return self.dock
 
     def toggle_panel(self, show):
@@ -93,14 +90,3 @@ class HorusQcPlugin:
         if not dock.isVisible():
             self.act_panel.setChecked(True)
         dock.run_checks()
-
-    def toggle_review(self, on):
-        dock = self.ensure_dock()
-        if on and not dock.isVisible():
-            self.act_panel.setChecked(True)
-        dock.btn_review.setChecked(on)
-
-    def _review_state(self, active):
-        self.act_review.blockSignals(True)
-        self.act_review.setChecked(active)
-        self.act_review.blockSignals(False)

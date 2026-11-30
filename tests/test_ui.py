@@ -1,17 +1,15 @@
-"""Smoke-test the real plugin UI headless: panel, background check, list, review keys, settings, live check."""
+"""Smoke-test the real plugin UI headless: panel, background check, list, live checks, edit log, settings."""
 
 import os
 import tempfile
 import time
 import unittest
 
-from qgis.PyQt.QtCore import QCoreApplication, QEvent, Qt
-from qgis.PyQt.QtGui import QKeyEvent
-from qgis.core import QgsCoordinateReferenceSystem, QgsPointXY, QgsProject, QgsRectangle
+from qgis.PyQt.QtCore import QCoreApplication, Qt
+from qgis.core import QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsProject, QgsRectangle
 
 from horus_qc.core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED
-from horus_qc.core.review import APPROVED
-from tests.fixtures import BUILDINGS, GRID, ROADS, fid_of, make_layer
+from tests.fixtures import BUILDINGS, GRID, ROADS, fid_of, make_layer, sq
 
 
 def wait_for(cond, timeout=20.0):
@@ -22,10 +20,6 @@ def wait_for(cond, timeout=20.0):
             return True
         time.sleep(0.01)
     return False
-
-
-def key(tool, k, text):
-    tool.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, k, Qt.KeyboardModifier.NoModifier, text))
 
 
 class UiTest(unittest.TestCase):
@@ -51,6 +45,7 @@ class UiTest(unittest.TestCase):
         self.dock = self.plugin.dock
 
     def tearDown(self):
+        self.dock.chk_live.setChecked(False)
         self.plugin.unload()
         for lyr in (self.b, self.r):
             if lyr.isEditable():
@@ -65,10 +60,14 @@ class UiTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: d.task is None), "task did not finish")
         return d.errors
 
-    def test_no_fix_buttons(self):
-        self.assertFalse(hasattr(self.dock, "btn_fix"))
-        with self.assertRaises(ImportError):
-            __import__("horus_qc.core.fixes")
+    def test_only_check_and_edit_log(self):
+        d = self.dock
+        self.assertEqual([d.tabs.tabText(i).split()[-2:] for i in range(d.tabs.count())], [["1", "Check"], ["Edit", "log"]])
+        for gone in ("btn_fix", "review", "btn_review"):
+            self.assertFalse(hasattr(d, gone), gone)
+        for module in ("horus_qc.core.fixes", "horus_qc.ui.review", "horus_qc.core.review", "horus_qc.core.block"):
+            with self.assertRaises(ImportError):
+                __import__(module)
 
     def test_autodetect_and_auto_area(self):
         d = self.dock
@@ -111,92 +110,107 @@ class UiTest(unittest.TestCase):
         self.assertTrue(os.path.getsize(os.path.join(out, "e.csv")) > 100)
         self.assertTrue(os.path.exists(os.path.join(out, "e.gpkg")))
 
-    def test_review_keys_shift_and_approve(self):
+    def live(self, on=True):
+        self.dock.chk_live.setChecked(on)
+        self.assertTrue(wait_for(lambda: self.dock.task is None), "first check did not finish")
+
+    def moved(self, label, dx, dy=0.0, layer=None):
+        layer = layer or self.b
+        fid = fid_of(layer, label)
+        g = QgsGeometry(layer.getFeature(fid).geometry())
+        g.translate(dx, dy)
+        layer.changeGeometry(fid, g)
+        return fid
+
+    def problems(self, fid, layer=None):
+        layer = layer or self.b
+        same_layer = lambda e: e.other_layer_id in ("", e.layer_id)  # noqa: E731
+        return sorted(e.check for e in self.dock.errors if e.status == "open" and e.layer_id == layer.id()
+                      and (e.fid == fid or (e.fid2 == fid and same_layer(e))))
+
+    def test_live_checks_update_the_list_while_editing(self):
         d = self.dock
-        rc = d.review
         self.set_area(SCOPE_ALL)
-        self.assertTrue(d.start_review())
-        self.assertEqual(len(rc.queue), len(BUILDINGS))
-        self.assertIs(self.iface.mapCanvas().mapTool(), rc.tool)
-        self.assertIsNotNone(rc.current)
-        # pick a 1.5 m roof->base lean on a 1-floor building
-        rc.start_pick()
-        rc.on_click(QgsPointXY(100, 100))
-        rc.on_click(QgsPointXY(99, 98.5))
-        self.assertIn("SW", d.lbl_vector.text())
-        fid = rc.current
-        before = self.b.getFeature(fid).geometry().centroid().asPoint()
-        key(rc.tool, Qt.Key.Key_2, "2")
-        after = self.b.getFeature(fid).geometry().centroid().asPoint()
-        self.assertAlmostEqual(after.x() - before.x(), -2.0, places=4)
-        self.assertAlmostEqual(after.y() - before.y(), -3.0, places=4)
-        key(rc.tool, Qt.Key.Key_Right, "")
-        after2 = self.b.getFeature(fid).geometry().centroid().asPoint()
-        self.assertAlmostEqual(after2.x() - after.x(), 0.25, places=4)
-        done_before = d.pb_today.value()
-        key(rc.tool, Qt.Key.Key_A, "a")
-        self.assertEqual(rc.status(fid), APPROVED)
-        self.assertEqual([f.name() for f in self.b.fields()], ["name"])
-        self.assertNotEqual(rc.current, fid)
-        self.assertEqual(rc.remaining(), len(BUILDINGS) - 1)
-        self.assertEqual(d.pb_today.value(), min(done_before + 1, d.pb_today.maximum()))
-        self.assertFalse(rc.on_key(Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier))
-        # the highlight follows undo
-        rc._set_current(fid)
-        self.b.undoStack().undo()  # nudge
-        band = rc.hl.current_bands[0].asGeometry()
-        self.assertAlmostEqual(band.centroid().asPoint().x(), after.x(), places=3)
-        d.btn_review.setChecked(False)
-        self.assertIsNot(self.iface.mapCanvas().mapTool(), rc.tool)
-        self.assertIn("Start", d.btn_review.text())
+        self.live()
+        self.assertTrue(d.area_checked)  # switching on lists what is already wrong
+        self.assertIn("b_duplicate", [e.check for e in d.errors])
+        extent = self.iface.mapCanvas().extent()
+        self.b.startEditing()
+        fid = self.moved("clean", 1201, 5)  # onto the road at x=1000
+        self.assertTrue(wait_for(lambda: "b_on_road" in self.problems(fid), 5), "live check did not add it")
+        self.assertEqual(self.iface.mapCanvas().extent(), extent)  # the map stays where you edit
+        self.moved("clean", -1201, -5)  # back where it was: the problem goes away
+        self.assertTrue(wait_for(lambda: not self.problems(fid), 5), self.problems(fid))
+        # deleting one of a duplicate pair clears the pair
+        a, b = fid_of(self.b, "dup_a"), fid_of(self.b, "dup_b")
+        self.assertIn("b_duplicate", self.problems(a))
+        self.b.deleteFeature(b)
+        self.assertTrue(wait_for(lambda: "b_duplicate" not in self.problems(a), 5))
+        # undo brings it back
+        self.b.undoStack().undo()
+        self.assertTrue(wait_for(lambda: "b_duplicate" in self.problems(a), 5))
 
-    def test_block_moves_once_and_is_never_moved_by_accident(self):
-        d, rc = self.dock, self.dock.review
+    def test_editing_a_road_rechecks_the_buildings_next_to_it(self):
         self.set_area(SCOPE_ALL)
-        self.assertTrue(d.start_review())
-        rc.start_pick()
-        rc.on_click(QgsPointXY(100, 100))
-        rc.on_click(QgsPointXY(99, 100))
-        rc._set_current(fid_of(self.b, "wall_a"))
-        x = lambda f: self.b.getFeature(f).geometry().centroid().asPoint().x()  # noqa: E731
-        a, b = fid_of(self.b, "wall_a"), fid_of(self.b, "wall_b")
-        start = x(a), x(b)
-        key(rc.tool, Qt.Key.Key_G, "g")
-        self.assertEqual(set(self.b.selectedFeatureIds()), {a, b})
-        key(rc.tool, Qt.Key.Key_2, "2")
-        self.assertAlmostEqual(x(a) - start[0], -2, places=4)
-        self.assertAlmostEqual(x(b) - start[1], -2, places=4)
-        rc.on_key(Qt.Key.Key_A, Qt.KeyboardModifier.ShiftModifier)  # approve the whole block
-        self.assertEqual((rc.status(a), rc.status(b)), (APPROVED, APPROVED))
-        self.assertEqual(self.b.selectedFeatureCount(), 0)
-        moved = x(a), x(b)
-        key(rc.tool, Qt.Key.Key_3, "3")
-        self.assertEqual((x(a), x(b)), moved)
-        rc._set_current(a)
-        key(rc.tool, Qt.Key.Key_L, "l")
-        self.assertEqual(rc.status(a), "")
-        # plain A on a selected block approves one building and lets go of the rest
-        self.b.selectByIds([a, b])
-        rc._set_current(a)
-        key(rc.tool, Qt.Key.Key_A, "a")
-        self.assertEqual(self.b.selectedFeatureCount(), 0)
+        self.live()
+        on_road = fid_of(self.b, "onroad")
+        self.assertIn("b_on_road", self.problems(on_road))
+        self.r.startEditing()
+        self.moved("through", 0, 30, self.r)  # the road moves away from the building
+        self.assertTrue(wait_for(lambda: "b_on_road" not in self.problems(on_road), 5))
 
-    def test_review_marks_and_report_survive_reopening(self):
-        d, rc = self.dock, self.dock.review
+    def test_new_building_problems_follow_it_through_save(self):
         self.set_area(SCOPE_ALL)
-        d.start_review()
-        fid = rc.current
-        key(rc.tool, Qt.Key.Key_F, "f")
-        self.plugin.unload()
-        self.plugin.initGui()
-        self.plugin.toggle_panel(True)
-        self.dock = d = self.plugin.dock
-        self.assertEqual(d.review.status(fid), "flagged")
+        self.live()
+        self.b.startEditing()
+        f = QgsFeature(self.b.fields())
+        g = QgsGeometry.fromWkt(sq(-200, 0, 10))  # on top of "clean"
+        g.convertToMultiType()
+        f.setGeometry(g)
+        f["name"] = "copy"
+        self.b.addFeature(f)
+        self.assertTrue(wait_for(lambda: any(e.fid < 0 for e in self.dock.errors), 5))
+        self.assertTrue(self.b.commitChanges())
+        new = fid_of(self.b, "copy")
+        self.assertTrue(wait_for(lambda: "b_duplicate" in self.problems(new), 5))
+        self.assertFalse(any(e.fid < 0 or (e.fid2 is not None and e.fid2 < 0) for e in self.dock.errors))
+
+    def test_live_off_leaves_the_list_alone(self):
+        d = self.dock
+        self.set_area(SCOPE_ALL)
+        self.run_checks()
+        before = [e.key for e in d.errors]
+        self.b.startEditing()
+        self.moved("clean", 1201, 5)
+        wait_for(lambda: False, 0.8)
+        self.assertEqual([e.key for e in d.errors], before)
+
+    def test_edit_log_shows_saved_buildings_and_roads(self):
+        d = self.dock
+        self.g.setDisplayExpression('"name"')
+        self.b.startEditing()
+        self.moved("clean", 1)
+        self.assertTrue(self.b.commitChanges())
+        short = fid_of(self.r, "short")
+        self.r.startEditing()
+        self.r.deleteFeature(short)
+        self.assertTrue(self.r.commitChanges())
+        rows = [[d.log.topLevelItem(i).text(c) for c in range(4)] for i in range(d.log.topLevelItemCount())]
+        self.assertEqual([r[1:] for r in rows], [["Road #%d" % short, "deleted", ""],
+                                                  ["Building #%d" % fid_of(self.b, "clean"), "changed", "cell"]])
+        self.assertIn("Buildings: 0 new · 1 changed", d.lbl_stats.text())
+        self.assertIn("Roads: 0 new · 0 changed · 1 deleted", d.lbl_stats.text())
+        self.assertEqual(d.pb_today.value(), 1)
+        cells = {d.by_grid.topLevelItem(i).text(0) for i in range(d.by_grid.topLevelItemCount())}
+        self.assertEqual(cells, {"cell", "outside the grid"})
+        d._zoom_to_logged(d.log.topLevelItem(1))
+        self.assertEqual(self.b.selectedFeatureIds(), [fid_of(self.b, "clean")])
         out = os.path.join(tempfile.mkdtemp(), "r.csv")
         d.write_report(out)
         with open(out, encoding="utf-8-sig") as fh:
-            self.assertIn("flagged", fh.read())
-        self.assertTrue(os.path.exists(out.replace(".csv", "_summary.csv")))
+            self.assertIn("changed", fh.read())
+        with open(out.replace(".csv", "_summary.csv"), encoding="utf-8-sig") as fh:
+            self.assertIn("TOTAL", fh.read())
 
     def test_grid_done_button(self):
         d = self.dock
@@ -205,29 +219,19 @@ class UiTest(unittest.TestCase):
         self.assertIn("Grids done: 1", d.lbl_grids.text())
         d.toggle_grid_done()
         self.assertIn("Grids done: 0", d.lbl_grids.text())
+        self.g.removeSelection()
+        self.iface.mapCanvas().setCenter(QgsGeometry.fromWkt("POINT(0 0)").asPoint())
+        d.toggle_grid_done()  # the cell at the map centre
+        self.assertIn("Grids done: 1", d.lbl_grids.text())
+        d.toggle_grid_done()
 
-    def test_key_presses_do_not_query_every_building(self):
-        d, rc = self.dock, self.dock.review
-        self.set_area(SCOPE_ALL)
-        d.start_review()
-        calls = []
-        import horus_qc.ui.review as mod
-        real = mod.keys_for
-        mod.keys_for = lambda *a: calls.append(a) or real(*a)
-        try:
-            for _ in range(5):
-                key(rc.tool, Qt.Key.Key_A, "a")
-        finally:
-            mod.keys_for = real
-        self.assertEqual(calls, [])
-
-    def test_earth_key_toggles_the_button(self):
+    def test_google_earth_button(self):
         d = self.dock
         opened = []
         d.earth.opener = lambda p: opened.append(p) or True
-        key(d.review.tool, Qt.Key.Key_J, "j")
-        self.assertTrue(d.btn_earth.isChecked())
-        key(d.review.tool, Qt.Key.Key_J, "j")
+        d.btn_earth.setChecked(True)
+        self.assertTrue(d.earth.on)
+        self.plugin.act_earth.trigger()
         self.assertFalse(d.btn_earth.isChecked())
         self.assertEqual(len(opened), 1)
 
@@ -239,87 +243,36 @@ class UiTest(unittest.TestCase):
         self.dock._autodetect_layers()
         self.assertIs(self.dock.buildings(), mine)
 
-    def test_home_row_keys_beat_qgis_shortcuts_only_during_review(self):
-        from qgis.PyQt.QtGui import QKeySequence
-        from qgis.PyQt.QtTest import QTest
-        from qgis.PyQt.QtWidgets import QMainWindow, QVBoxLayout, QWidget
-        from horus_qc.compat import QAction
-
-        d, rc, canvas = self.dock, self.dock.review, self.iface.mapCanvas()
-        win, box, fired = QMainWindow(), QWidget(), []
-        QVBoxLayout(box).addWidget(canvas)
-        win.setCentralWidget(box)
-        for k in ("S", "G", "Left"):  # S is snapping in QGIS; G and Left stand for the user's own shortcuts
-            act = QAction(win)
-            act.setShortcut(QKeySequence(k))
-            act.triggered.connect(lambda *_a, k=k: fired.append(k))
-            win.addAction(act)
-        try:
-            win.show()
-            win.activateWindow()
-            canvas.setFocus()
-            wait_for(lambda: canvas.hasFocus(), 5)
-            self.set_area(SCOPE_ALL)
-            QTest.keyClick(canvas, Qt.Key.Key_S)
-            self.assertEqual(fired, ["S"])  # before review QGIS gets it
-            d.start_review()
-            rc._set_current(fid_of(self.b, "wall_a"))
-            x = lambda: self.b.getFeature(fid_of(self.b, "wall_a")).geometry().centroid().asPoint().x()  # noqa: E731
-            extent, start, pos = canvas.extent(), x(), rc.pos
-            QTest.keyClick(canvas, Qt.Key.Key_Left)
-            self.assertAlmostEqual(x() - start, -0.25, places=4)  # moved once
-            self.assertEqual(canvas.extent(), extent)  # and the map didn't pan
-            QTest.keyClick(canvas, Qt.Key.Key_G)
-            self.assertEqual(self.b.selectedFeatureCount(), 2)
-            QTest.keyClick(canvas, Qt.Key.Key_S)
-            self.assertNotEqual(rc.pos, pos)
-            self.assertEqual(fired, ["S"])  # none of them reached QGIS
-            d.btn_review.setChecked(False)
-            rc.deactivate()
-            QTest.keyClick(canvas, Qt.Key.Key_S)
-            self.assertEqual(fired, ["S", "S"])  # after review QGIS has it back
-        finally:
-            canvas.setParent(None)
-            win.close()
-
-    def test_every_home_row_key_does_something_and_old_keys_do_not(self):
-        rc, none = self.dock.review, Qt.KeyboardModifier.NoModifier
-        for k in "ASDFGHJKL":
-            self.assertIsNotNone(rc.action_for(getattr(Qt.Key, "Key_" + k), none), k)
-        for k in "WEQNBRV":
-            self.assertIsNone(rc.action_for(getattr(Qt.Key, "Key_" + k), none), k)
-        for k in "SZ":
-            self.assertIsNone(rc.action_for(getattr(Qt.Key, "Key_" + k), Qt.KeyboardModifier.ControlModifier), k)
-
     def test_settings_dialog_applies_changes(self):
         from horus_qc.ui.settings_dialog import SettingsDialog
 
         dlg = SettingsDialog(self.dock)
-        dlg.spins["min_area_m2"].setValue(12.5)
-        self.assertEqual(self.dock.settings.min_area_m2, 12.5)
+        dlg.spins["undershoot_m"].setValue(7.5)
+        self.assertEqual(self.dock.settings.undershoot_m, 7.5)
         dlg.sp_target.setValue(450)
         self.assertEqual(self.dock.pb_today.maximum(), 450)
+        dlg.cb_counts.setCurrentIndex(dlg.cb_counts.findData("all"))
+        self.assertIn("buildings and roads", self.dock.pb_today.format())
         top = dlg.tree.topLevelItem(0)
         first = top.child(0)
         key0 = first.data(0, Qt.ItemDataRole.UserRole)
         first.setCheckState(0, Qt.CheckState.Unchecked)
         self.assertNotIn(key0, self.dock.settings.enabled_checks)
         dlg._reset()
-        self.assertEqual(self.dock.settings.min_area_m2, 6.0)
+        self.assertEqual(self.dock.settings.undershoot_m, 3.0)
+        self.assertEqual(self.dock.settings.target_counts, "buildings")
         first.setCheckState(0, Qt.CheckState.Checked)
         dlg.close()
 
-    def test_live_check_after_edit(self):
-        d = self.dock
-        found = []
-        d.live.found.connect(lambda errs: found.append(errs))
-        self.b.startEditing()
-        fid = fid_of(self.b, "clean")
-        g = self.b.getFeature(fid).geometry()
-        g.translate(1201, 5)  # lands on the road at x=1000
-        self.b.changeGeometry(fid, g)
-        self.assertTrue(wait_for(lambda: bool(found), 5), "live check did not fire")
-        self.assertIn("b_on_road", [e.check for e in found[-1]])
+    def test_live_switch_is_remembered(self):
+        self.dock.chk_live.setChecked(True)
+        self.plugin.unload()
+        self.plugin.initGui()
+        self.plugin.toggle_panel(True)
+        self.dock = self.plugin.dock
+        self.assertTrue(self.dock.chk_live.isChecked())
+        self.plugin.act_live.trigger()
+        self.assertFalse(self.dock.settings.live_check)
 
 
 if __name__ == "__main__":

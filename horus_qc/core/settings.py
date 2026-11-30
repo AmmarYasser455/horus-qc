@@ -8,16 +8,18 @@ from qgis.PyQt.QtCore import QSettings
 from .catalog import CHECKS, DEFAULT_ENABLED
 
 PREFIX = "horus_qc/"
-NEW_IN_1_2 = {"c_new", "c_removed"}
-TARGETS = [("worked", "reviewed or edited buildings"), ("reviewed", "reviewed buildings"),
-           ("edited", "saved edits (new, changed, deleted)")]
+TARGETS = [("buildings", "edited buildings"), ("all", "edited buildings and roads")]
+# saved by Horus 1.x for the Review mode and shape checks removed in 2.0
+OBSOLETE = ("min_area_m2", "max_area_m2", "square_min_dev_deg", "square_max_dev_deg", "spike_angle_deg",
+            "road_setback_m", "min_road_length_m", "nudge_m", "nudge_big_m", "auto_zoom", "zoom_scale",
+            "serpentine_band_m", "block_gap_m", "block_ratio", "ref_tolerance_m", "reviewer")
 
 
-def _default_reviewer():
+def _default_editor():
     try:
         return getpass.getuser()
     except Exception:
-        return "reviewer"
+        return "editor"
 
 
 @dataclass
@@ -28,39 +30,23 @@ class QcSettings:
     contained_ratio: float = 0.95
     partial_ratio: float = 0.15
     gap_tolerance_m: float = 0.5
-    # building shape
-    min_area_m2: float = 6.0
-    max_area_m2: float = 5000.0
-    square_min_dev_deg: float = 3.0
-    square_max_dev_deg: float = 12.0
-    spike_angle_deg: float = 15.0
     # building vs road / grid
     road_buffer_m: float = 1.0
     road_min_overlap_m2: float = 0.5
-    road_setback_m: float = 3.0
     grid_edge_m: float = 5.0
     # roads
     connect_tolerance_m: float = 0.05
     undershoot_m: float = 3.0
     overshoot_m: float = 3.0
-    min_road_length_m: float = 1.0
     road_overlap_min_m: float = 1.0
     isolated_max_length_m: float = 300.0
-    # review workflow
-    reviewer: str = field(default_factory=_default_reviewer)
+    # edit log and daily target
+    editor: str = field(default_factory=_default_editor)
     daily_target: int = 600
-    target_counts: str = "worked"  # worked | reviewed | edited
+    target_counts: str = "buildings"  # buildings | all
     grid_target: int = 0
-    nudge_m: float = 0.25
-    nudge_big_m: float = 1.0
-    auto_zoom: bool = True
-    zoom_scale: int = 400
-    live_check: bool = True
-    serpentine_band_m: float = 40.0
-    block_gap_m: float = 15.0
-    block_ratio: float = 2.0
-    # candidates from a reference layer
-    ref_tolerance_m: float = 5.0
+    # problems appear in the list while you edit
+    live_check: bool = False
     enabled_checks: set = field(default_factory=lambda: set(DEFAULT_ENABLED))
 
     @classmethod
@@ -88,9 +74,20 @@ class QcSettings:
                 pass
         # checks added since the settings were saved start in their default state
         known = s.value(PREFIX + "known_checks", None)
-        known = set(str(known).split(",")) if known else set(CHECKS) - NEW_IN_1_2
+        known = set(str(known).split(",")) if known else set(CHECKS)
         obj.enabled_checks |= {k for k in DEFAULT_ENABLED if k not in known}
+        obj._upgrade_from_1x(s)
         return obj
+
+    def _upgrade_from_1x(self, s):
+        """Carry over what still applies from Horus 1.x and forget the rest."""
+        if not s.contains(PREFIX + "editor") and s.contains(PREFIX + "reviewer"):
+            self.editor = str(s.value(PREFIX + "reviewer")) or self.editor
+        if self.target_counts not in dict(TARGETS):
+            self.target_counts = "buildings"  # 1.x counted reviewed or edited buildings
+        for name in OBSOLETE:
+            s.remove(PREFIX + name)
+        s.remove(PREFIX + "stats")  # 1.x review counters per day
 
     def save(self):
         s = QSettings()
@@ -109,22 +106,12 @@ SETTING_SPECS = [
     ("contained_ratio", "Inside another if overlap ≥ (share of smaller)", 0.5, 1.0, 0.01, 2, "Building overlaps"),
     ("partial_ratio", "Real overlap if ≥ (share of smaller), else shared wall", 0.01, 0.9, 0.01, 2, "Building overlaps"),
     ("gap_tolerance_m", "Hairline gap tolerance (m)", 0.0, 5.0, 0.05, 2, "Building overlaps"),
-    ("min_area_m2", "Minimum building area (m²)", 0.0, 500.0, 0.5, 1, "Building shape"),
-    ("max_area_m2", "Maximum building area (m²)", 10.0, 1e6, 100.0, 0, "Building shape"),
-    ("square_min_dev_deg", "Flag corners off 90° by more than (°)", 0.5, 30.0, 0.5, 1, "Building shape"),
-    ("square_max_dev_deg", "…but less than (°), larger is intentional", 2.0, 45.0, 0.5, 1, "Building shape"),
-    ("spike_angle_deg", "Spike if corner sharper than (°)", 1.0, 45.0, 1.0, 0, "Building shape"),
     ("road_buffer_m", "Road half-width buffer (m)", 0.0, 30.0, 0.25, 2, "Buildings vs roads & grids"),
     ("road_min_overlap_m2", "Min building-on-road area (m²)", 0.0, 50.0, 0.1, 2, "Buildings vs roads & grids"),
-    ("road_setback_m", "Set-back distance from road (m)", 0.0, 50.0, 0.5, 1, "Buildings vs roads & grids"),
     ("grid_edge_m", "Ignore road ends within (m) of grid edge", 0.0, 100.0, 1.0, 1, "Buildings vs roads & grids"),
-    ("block_gap_m", "Group (G): neighbours closer than (m)", 0.0, 100.0, 1.0, 1, "Block moves"),
-    ("block_ratio", "Group (G): size at most this many times bigger or smaller", 1.0, 20.0, 0.25, 2, "Block moves"),
-    ("ref_tolerance_m", "Same building if closer than (m)", 0.0, 50.0, 0.5, 1, "Reference layer"),
     ("connect_tolerance_m", "Roads connected if closer than (m)", 0.0, 2.0, 0.01, 2, "Roads"),
     ("undershoot_m", "Undershoot search distance (m)", 0.0, 50.0, 0.5, 1, "Roads"),
     ("overshoot_m", "Overshoot max tail length (m)", 0.0, 50.0, 0.5, 1, "Roads"),
-    ("min_road_length_m", "Minimum road segment length (m)", 0.0, 50.0, 0.5, 1, "Roads"),
     ("road_overlap_min_m", "Flag shared road length ≥ (m)", 0.0, 50.0, 0.5, 1, "Roads"),
     ("isolated_max_length_m", "Isolated network piece if total ≤ (m)", 0.0, 1e5, 50.0, 0, "Roads"),
 ]

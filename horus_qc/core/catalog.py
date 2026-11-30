@@ -28,7 +28,7 @@ class CheckDef:
     why: str
     steps: tuple
     default_on: bool = True
-    live: bool = False  # also run instantly after each edit
+    live: bool = True  # also re-checked while you edit (needs only the features around the edit)
 
 
 _CHECKS = [
@@ -45,28 +45,24 @@ _CHECKS = [
         "so areas and overlaps involving it are unreliable.",
         ("Zoom to the marker: it sits on the exact problem spot.",
          "Use the Vertex tool to move or delete the vertex causing it, or redraw the building."),
-        live=True,
     ),
     CheckDef(
         "b_self_intersection", BUILDING, "Outline crosses itself", HIGH,
         "The outline crosses itself like a bow-tie, usually because two corners were clicked in the wrong order.",
         ("Zoom to the marker at the crossing point.",
          "With the Vertex tool, drag one of the crossing vertices back to its correct corner."),
-        live=True,
     ),
     CheckDef(
         "b_multipart", BUILDING, "Several buildings in one feature", MEDIUM,
         "One feature holds several separate polygons. Each building should be its own feature.",
         ("Check that every part is a real building.",
          "Use Vector › Geometry Tools › Multipart to Singleparts, or redraw the extra parts as new features."),
-        live=True,
     ),
     CheckDef(
         "b_duplicate", BUILDING, "Duplicate building", CRITICAL,
         "Two features cover almost the same footprint, usually a building drawn or pasted twice.",
         ("Compare the two outlines (the other one is dashed).",
          "Keep the better one and delete the other."),
-        live=True,
     ),
     CheckDef(
         "b_contained", BUILDING, "Building inside another", HIGH,
@@ -74,15 +70,13 @@ _CHECKS = [
         ("Check the imagery: is it one building or two?",
          "One building: delete the inner feature.",
          "Two buildings: redraw them so they share a wall instead of overlapping."),
-        live=True,
     ),
     CheckDef(
         "b_overlap", BUILDING, "Overlapping buildings", HIGH,
         "Two buildings overlap by a large share of the smaller one. Usually one was not shifted to its base "
         "or was shifted onto its neighbour.",
         ("Look at the imagery and decide which outline is wrong.",
-         "Shift it to its base in Review mode (keys 1-9), or move its vertices."),
-        live=True,
+         "Move that building to its base with the Move Feature tool, or fix its vertices."),
     ),
     CheckDef(
         "b_shared_wall", BUILDING, "Thin overlap on a shared wall", LOW,
@@ -97,72 +91,23 @@ _CHECKS = [
          "If there's a real alley, press Ignore."),
     ),
     CheckDef(
-        "b_tiny", BUILDING, "Building too small", MEDIUM,
-        "The footprint is smaller than the minimum building area: often a stray click or a leftover sliver.",
-        ("Check the imagery.",
-         "Delete it if it isn't a building, or redraw it at full size."),
-        live=True,
-    ),
-    CheckDef(
-        "b_huge", BUILDING, "Building unusually large", MEDIUM,
-        "The footprint is larger than expected: maybe several buildings drawn as one, or a yard drawn by mistake.",
-        ("Check the imagery.",
-         "Split it into separate buildings with the Split Features tool if needed."),
-    ),
-    CheckDef(
-        "b_not_square", BUILDING, "Corners almost square", LOW,
-        "One or more corners are a few degrees off 90°. On rectangular buildings this is digitising wobble.",
-        ("Move the marked corners with the Vertex tool, or redraw with the Rectangle tool.",
-         "If the building really isn't rectangular, press Ignore."),
-    ),
-    CheckDef(
-        "b_spike", BUILDING, "Spike in the outline", MEDIUM,
-        "A vertex makes a very sharp spike, usually from a double click or a vertex dragged by accident.",
-        ("Zoom to the marker on the spike.",
-         "Delete that vertex with the Vertex tool."),
-        live=True,
-    ),
-    CheckDef(
         "b_on_road", BUILDING, "Building on road", HIGH,
         "The building overlaps the road. Usually it wasn't shifted to its base, or the road is misaligned.",
         ("Compare with the imagery: is the building or the road in the wrong place?",
-         "Shift the building to its base (Review mode), or move the road vertices.",
+         "Move the building to its base with the Move Feature tool, or move the road vertices.",
          "If the building really encroaches on the road, press Ignore and report it."),
-        live=True,
-    ),
-    CheckDef(
-        "b_road_setback", BUILDING, "Building very close to road", LOW,
-        "The building is closer to the road centreline than the set-back distance.",
-        ("Check the building and road positions against the imagery.",),
-        default_on=False,
     ),
     CheckDef(
         "b_crosses_grid", BUILDING, "Building crosses grid edge", MEDIUM,
         "The building is cut by a grid boundary. It belongs to the grid that holds its centre.",
-        ("If its centre is in your grid, review it as usual.",
-         "Tell the neighbouring grid's reviewer so it isn't edited twice."),
-        live=True,
+        ("If its centre is in your grid, correct it as usual.",
+         "Tell whoever works on the neighbouring grid, so it isn't edited twice."),
     ),
     CheckDef(
         "b_outside_grid", BUILDING, "Building outside all grids", HIGH,
         "The building lies outside every grid cell, so nobody is assigned to review it.",
         ("Check that the grid layer is complete.",
          "If the building is real, report it so the grid can be extended."),
-    ),
-    CheckDef(
-        "c_new", BUILDING, "Possible new building", LOW,
-        "The reference layer has a building here and your layer doesn't. Reference footprints can be wrong or out "
-        "of date, so this is only a place to look.",
-        ("Check the latest imagery.",
-         "If there really is a building, draw it from the imagery. Don't copy the reference shape.",
-         "Otherwise press Ignore."),
-    ),
-    CheckDef(
-        "c_removed", BUILDING, "Possible demolished building", LOW,
-        "The reference layer has no building here. It may be demolished, newer than the reference, or simply "
-        "missing from it.",
-        ("Check the latest imagery.",
-         "Delete it only if the imagery shows it is gone. Otherwise press Ignore."),
     ),
     # ------------------------------------------------------------------ roads
     CheckDef(
@@ -174,14 +119,12 @@ _CHECKS = [
         "r_invalid", ROAD, "Invalid road line", HIGH,
         "The road line is broken (for example it has too few points).",
         ("Redraw the road.",),
-        live=True,
     ),
     CheckDef(
         "r_self_intersection", ROAD, "Road crosses itself", MEDIUM,
         "The road line loops over itself, often from a zig-zag while digitising.",
         ("Zoom to the marker at the crossing.",
          "Delete or move the vertices that make the loop."),
-        live=True,
     ),
     CheckDef(
         "r_multipart", ROAD, "Several roads in one feature", MEDIUM,
@@ -192,7 +135,6 @@ _CHECKS = [
         "r_duplicate", ROAD, "Duplicate road", HIGH,
         "Two road features run along the same line for almost their whole length.",
         ("Keep the better-aligned one and delete the other.",),
-        live=True,
     ),
     CheckDef(
         "r_overlap", ROAD, "Roads on top of each other", MEDIUM,
@@ -204,14 +146,12 @@ _CHECKS = [
         "The road ends a few metres before another road, so the network isn't connected.",
         ("Turn snapping on and drag the road end onto the other road.",
          "If it's a real dead end, press Ignore."),
-        live=True,
     ),
     CheckDef(
         "r_overshoot", ROAD, "Road runs past junction", LOW,
         "The road crosses another road and continues a few metres past it, leaving a short tail.",
         ("Delete the tail vertices so the road ends on the junction.",
          "If the road really continues, extend it properly."),
-        live=True,
     ),
     CheckDef(
         "r_dead_end", ROAD, "Dead end", LOW,
@@ -223,11 +163,7 @@ _CHECKS = [
         "r_isolated", ROAD, "Road not connected to network", MEDIUM,
         "A small group of roads isn't connected to the main road network.",
         ("Check whether it should join a nearby road, and connect it with snapping on.",),
-    ),
-    CheckDef(
-        "r_short", ROAD, "Very short road piece", LOW,
-        "The segment is shorter than the minimum road length, usually left over from a split or double click.",
-        ("Delete it, or merge it with the road next to it.",),
+        live=False,  # needs the whole road network
     ),
 ]
 

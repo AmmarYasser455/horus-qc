@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.0.0 (2026-11-30)
+
+Horus now does three things: topology checks, an edit log and Google Earth.
+
+### Added
+- **Live checks** (tick *Live* on the Check tab): a moment after each edit, the buildings and roads you changed, and the buildings next to a changed road, are checked again and the problem list updates by itself. The map stays where you are editing. Deleted features take their problems with them, undo brings them back, and new features keep their problems after saving. Every check runs live except *Road not connected to network*, which needs the whole network (press Check for it).
+- **Edit log** tab: every saved edit to your buildings **and roads**, with its time, your name and its grid cell (the grid layer's display name); counts per grid cell; the daily target can count buildings or buildings and roads; *Grid done* uses the selected cell or the one at the map centre; double-click an edit to zoom to it; CSV report with a per-grid summary.
+- **Google Earth** button at the top of the panel (also in the Vector › Horus QC menu, where you can give it a shortcut). A *Live checks on/off* menu action too.
+- *Ignore* now also hides a pair problem when a live check reports it on the other feature of the pair.
+
+### Removed
+- **Review mode**: walking through buildings, roof-to-base moves with 1–9, the lean (K), approve / skip / flag keys, group moves (G) and review marks.
+- Checks that are not topology: building too small, building unusually large, corners almost square, spike in the outline, building very close to road, very short road piece, and possible new or demolished buildings from a reference layer.
+
+### Kept when you update
+- Your settings (your name moves to *Your name* under *Your day*), the problems you ignored, finished grids and today's saved-edit counts. Settings only used by the removed features are cleaned out of your QGIS profile.
+
 ## 1.2.1 (2026-11-29)
 
 - Safer error handling, as asked by the plugins.qgis.org security scan. No change in how Horus works.

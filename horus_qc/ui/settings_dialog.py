@@ -9,7 +9,6 @@ from qgis.PyQt.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
     QScrollArea,
@@ -21,9 +20,6 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..core.catalog import BUILDING_CHECKS, ROAD_CHECKS
-from qgis.gui import QgsMapLayerComboBox
-
-from ..compat import layer_filter
 from ..core.settings import SETTING_SPECS, TARGETS, QcSettings
 
 
@@ -42,60 +38,36 @@ class SettingsDialog(QDialog):
         scroll.setWidget(body)
         outer.addWidget(scroll)
 
-        # ---------------------------------------------------------- review
-        rv = QGroupBox("Review")
-        f = QFormLayout(rv)
-        self.ed_reviewer = QLineEdit(self.s.reviewer)
-        self.ed_reviewer.editingFinished.connect(
-            lambda: self._set("reviewer", self.ed_reviewer.text().strip() or "reviewer"))
-        f.addRow("Your name", self.ed_reviewer)
+        # ---------------------------------------------------------- your day
+        you = QGroupBox("Your day")
+        f = QFormLayout(you)
+        self.ed_editor = QLineEdit(self.s.editor)
+        self.ed_editor.editingFinished.connect(lambda: self._set("editor", self.ed_editor.text().strip() or "editor"))
+        f.addRow("Your name", self.ed_editor)
         self.sp_target = self._int(self.s.daily_target, 1, 100000, lambda v: self._set("daily_target", v))
         f.addRow("Daily target", self.sp_target)
         self.cb_counts = QComboBox()
+        self.cb_counts.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_counts.setMinimumContentsLength(12)
         for key, label in TARGETS:
             self.cb_counts.addItem(label, key)
         self.cb_counts.setCurrentIndex(max(0, self.cb_counts.findData(self.s.target_counts)))
         self.cb_counts.currentIndexChanged.connect(lambda *_: self._set("target_counts", self.cb_counts.currentData()))
         f.addRow("The target counts", self.cb_counts)
         self.sp_grids = self._int(self.s.grid_target, 0, 1000, lambda v: self._set("grid_target", v))
-        f.addRow("Grids per day (0 = no target)", self.sp_grids)
-        self.cb_ref = QgsMapLayerComboBox()
-        self.cb_ref.setFilters(layer_filter("polygon"))
-        self.cb_ref.setAllowEmptyLayer(True)
-        self.cb_ref.setLayer(dock.reference())
-        self.cb_ref.setToolTip("Optional footprints (for example Google Open Buildings) used only to point at possible new or "
-                               "demolished buildings")
-        self.cb_ref.layerChanged.connect(lambda *_: dock.set_reference(self.cb_ref.currentLayer()))
-        f.addRow("Reference layer", self.cb_ref)
-        self.chk_skip = QCheckBox("Skip buildings already approved or flagged")
-        self.chk_skip.setChecked(dock.review.only_unreviewed)
-        self.chk_skip.toggled.connect(lambda v: setattr(dock.review, "only_unreviewed", v))
-        f.addRow(self.chk_skip)
-        self.sp_ref = self._int(dock.review.ref_floors, 1, 30, lambda v: setattr(dock.review, "ref_floors", v))
-        self.sp_ref.setToolTip("Floors of the building you pick the lean on (K). The lean is stored per floor.")
-        f.addRow("Pick the lean on a building of (floors)", self.sp_ref)
-        self.sp_nudge = self._dbl(self.s.nudge_m, 0.01, 5, 0.05, " m", lambda v: self._set("nudge_m", v))
-        f.addRow("Arrow key step", self.sp_nudge)
-        self.sp_big = self._dbl(self.s.nudge_big_m, 0.05, 20, 0.25, " m", lambda v: self._set("nudge_big_m", v))
-        f.addRow("Shift + arrow key step", self.sp_big)
-        zr = QHBoxLayout()
-        self.chk_zoom = QCheckBox("Zoom to each building at 1:")
-        self.chk_zoom.setChecked(self.s.auto_zoom)
-        self.chk_zoom.toggled.connect(lambda v: self._set("auto_zoom", v))
-        self.sp_scale = self._int(self.s.zoom_scale, 50, 100000, lambda v: self._set("zoom_scale", v))
-        zr.addWidget(self.chk_zoom)
-        zr.addWidget(self.sp_scale)
-        f.addRow(zr)
-        self.chk_live = QCheckBox("Warn me instantly when an edit creates a problem")
+        self.sp_grids.setSpecialValueText("no target")
+        f.addRow("Grids per day", self.sp_grids)
+        self.chk_live = QCheckBox("Live checks while I edit")
+        self.chk_live.setToolTip("Problems in the buildings and roads you edit appear in the list by themselves")
         self.chk_live.setChecked(self.s.live_check)
         self.chk_live.toggled.connect(lambda v: self._set("live_check", v))
         f.addRow(self.chk_live)
-        note = QLabel("Review marks and counts are kept in a private file on this computer. Horus never adds fields to your "
+        note = QLabel("Your saved edits are logged in a private file on this computer. Horus never adds fields to your "
                       "layers and never saves your edits for you.")
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
         f.addRow(note)
-        lay.addWidget(rv)
+        lay.addWidget(you)
 
         # ---------------------------------------------------------- checks
         ck = QGroupBox("Which problems to look for")
@@ -182,9 +154,7 @@ class SettingsDialog(QDialog):
         d = QcSettings()
         for attr, sp in self.spins.items():
             sp.setValue(getattr(d, attr))
-        self.sp_nudge.setValue(d.nudge_m)
-        self.sp_big.setValue(d.nudge_big_m)
-        self.sp_scale.setValue(d.zoom_scale)
-        self.chk_zoom.setChecked(d.auto_zoom)
         self.chk_live.setChecked(d.live_check)
         self.sp_target.setValue(d.daily_target)
+        self.sp_grids.setValue(d.grid_target)
+        self.cb_counts.setCurrentIndex(max(0, self.cb_counts.findData(d.target_counts)))
