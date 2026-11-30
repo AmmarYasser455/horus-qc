@@ -63,7 +63,7 @@ jobs:
         if: env.QGIS_PLUGIN_TOKEN != ''
         run: |
           curl --fail-with-body -sS -X POST \
-            "https://plugins.qgis.org/plugins/horus_qc/version/add/api/" \
+            "https://plugins.qgis.org/plugins/api/horus_qc/version/add/" \
             -H "Authorization: Bearer ${QGIS_PLUGIN_TOKEN}" \
             -F "package=@dist/horus_qc-${VERSION}.zip" \
             -F "auto_approve_after_scan=true"
