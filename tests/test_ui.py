@@ -282,6 +282,18 @@ class UiTest(unittest.TestCase):
         self.assertFalse(d.btn_earth.isChecked())
         self.assertEqual(len(opened), 1)
 
+    def test_imagery_menu_and_next_action(self):
+        d = self.dock
+        d._fill_imagery_menu()
+        names = [a.text() for a in d.imagery_menu.actions() if a.text()]
+        self.assertEqual(names[0], "Esri World Imagery")
+        self.assertIn("No imagery", names)
+        self.plugin.act_imagery.trigger()
+        self.assertEqual(d.btn_imagery.text(), "Imagery: Esri World Imagery")
+        layer = next(lyr for lyr in QgsProject.instance().mapLayers().values() if lyr.name().startswith("Imagery: "))
+        QgsProject.instance().removeMapLayer(layer.id())  # removed by hand in the Layers panel
+        self.assertEqual(d.btn_imagery.text(), "Imagery")
+
     def test_reference_layer_is_never_picked_for_editing(self):
         QgsProject.instance().removeAllMapLayers()
         make_layer("building", BUILDINGS, name="open_buildings_v3")

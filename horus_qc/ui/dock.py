@@ -17,6 +17,7 @@ from qgis.PyQt.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -41,7 +42,7 @@ from qgis.core import (
 )
 from qgis.gui import QgsMapLayerComboBox
 
-from ..compat import GEOM_LINE, GEOM_POLYGON, MSG_CRITICAL, MSG_INFO, MSG_SUCCESS, MSG_WARNING, layer_filter
+from ..compat import GEOM_LINE, GEOM_POLYGON, MSG_CRITICAL, MSG_INFO, MSG_SUCCESS, MSG_WARNING, QAction, layer_filter
 from ..core.catalog import CHECKS, CRITICAL, HIGH, LIVE_CHECKS, LOW, MEDIUM, SEVERITY_COLORS, SEVERITY_RANK
 from ..core.engine import Cancelled, run_job
 from ..core.grids import count_buildings, detect_fields, my_cells, time_left_text
@@ -50,6 +51,7 @@ from ..core.settings import QcSettings
 from ..core.store import ADDED, BUILDING, CHANGED, DELETED, ROAD, LocalStore, keys_for, layer_identity
 from ..core.worklog import WorkTracker, today_text
 from .earth import EarthSync
+from .imagery import ESRI, Imagery, sources
 from .live import LiveChecker
 from .markers import ErrorLayer, Highlighter, zoom_to
 
@@ -130,6 +132,7 @@ class HorusDock(QDockWidget):
         self.error_layer = ErrorLayer()
         self.hl = Highlighter(self.canvas)
         self.earth = EarthSync(self.canvas)
+        self.imagery = Imagery()
         self.live = LiveChecker(iface, lambda: self.settings, self.ignored_keys, self._live_area)
 
         root = QWidget()
@@ -143,11 +146,20 @@ class HorusDock(QDockWidget):
         self.btn_earth.setToolTip("Google Earth Pro moves with the QGIS map. While the map stands still you can pan it "
                                   "and use its history. Closed it? Vector › Horus QC › Reopen Google Earth.")
         self.btn_earth.toggled.connect(lambda on: self.earth.set_on(on))
+        self.btn_imagery = QToolButton()
+        self.btn_imagery.setText("Imagery")
+        self.btn_imagery.setToolTip("Satellite imagery under your layers: Esri World Imagery, or Google, Bing and any "
+                                    "other tile connection saved in QGIS (Browser › XYZ Tiles)")
+        self.btn_imagery.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.imagery_menu = QMenu(self.btn_imagery)
+        self.imagery_menu.aboutToShow.connect(self._fill_imagery_menu)
+        self.btn_imagery.setMenu(self.imagery_menu)
         self.btn_settings = QToolButton()
         self.btn_settings.setText("⚙ Settings")
         self.btn_settings.clicked.connect(self.open_settings)
         top.addWidget(title)
         top.addStretch(1)
+        top.addWidget(self.btn_imagery)
         top.addWidget(self.btn_earth)
         top.addWidget(self.btn_settings)
         lay.addLayout(top)
@@ -160,13 +172,17 @@ class HorusDock(QDockWidget):
 
         self.earth.toggled.connect(self._on_earth)
         self.earth.message.connect(lambda text, lvl: self.push(text, lvl, 8))
+        self.imagery.changed.connect(self._on_imagery)
+        self.imagery.message.connect(lambda text, lvl: self.push(text, lvl, 4))
         self.live.updated.connect(self.merge_live)
         self.work.saved.connect(self.refresh)
         QgsProject.instance().cleared.connect(self._on_project_cleared)
         QgsProject.instance().readProject.connect(self._on_read_project)
+        QgsProject.instance().layersRemoved.connect(self._layers_removed)
 
         self._autodetect_layers()
         self._layers_changed()
+        self._on_imagery(self.imagery.current())
         if not self.store.persistent:
             self.push("The edit log can't be saved on this computer and lasts until QGIS closes: %s"
                       % self.store.error, 1, 10)
@@ -699,6 +715,45 @@ class HorusDock(QDockWidget):
         lay.addWidget(b_rep, 0, Qt.AlignmentFlag.AlignRight)
         return w
 
+    # ---------------------------------------------------------------- imagery
+    def _fill_imagery_menu(self):
+        menu, now = self.imagery_menu, self.imagery.current()
+        menu.clear()
+        for name, _source in sources():
+            act = QAction(name, menu)
+            act.setCheckable(True)
+            act.setChecked(name == now)
+            act.triggered.connect(lambda _c=False, n=name: self.imagery.show(n))
+            menu.addAction(act)
+            if name == ESRI:
+                menu.addSeparator()
+        if len(menu.actions()) <= 2:
+            note = menu.addAction("Your saved tile connections appear here")
+            note.setEnabled(False)
+        menu.addSeparator()
+        off = menu.addAction("No imagery")
+        off.setEnabled(bool(now))
+        off.triggered.connect(lambda *_: self.imagery.off())
+        menu.addAction("Add Google, Bing or other imagery…").triggered.connect(self._how_to_add_imagery)
+
+    def _layers_removed(self, *_):
+        if not self._closed:  # the imagery layer may have been removed by hand
+            self._on_imagery(self.imagery.current())
+
+    def _on_imagery(self, name):
+        self.btn_imagery.setText("Imagery: %s" % name if name else "Imagery")
+
+    def _how_to_add_imagery(self):
+        from qgis.PyQt.QtWidgets import QMessageBox
+
+        QMessageBox.information(
+            self, "Add imagery",
+            "Horus lists every tile connection saved in QGIS, next to Esri World Imagery.\n\n"
+            "To add Google, Bing or your organisation's imagery:\n"
+            "1. In the Browser panel, right-click XYZ Tiles › New Connection…\n"
+            "2. Give it a name and paste the tile URL your team uses, then OK.\n\n"
+            "It then appears in this menu. Use imagery under the terms your organisation has with its provider.")
+
     def _on_earth(self, on):
         self.btn_earth.blockSignals(True)
         self.btn_earth.setChecked(on)
@@ -899,6 +954,7 @@ class HorusDock(QDockWidget):
     # ================================================================ lifecycle
     def _on_read_project(self, *_):
         self._autodetect_layers()
+        self._on_imagery(self.imagery.current())
         self.refresh()
 
     def _on_project_cleared(self):
@@ -934,7 +990,8 @@ class HorusDock(QDockWidget):
         self.error_layer.clear()
         self.store.close()
         project = QgsProject.instance()
-        for sig, slot in ((project.cleared, self._on_project_cleared), (project.readProject, self._on_read_project)):
+        for sig, slot in ((project.cleared, self._on_project_cleared), (project.readProject, self._on_read_project),
+                          (project.layersRemoved, self._layers_removed)):
             try:
                 sig.disconnect(slot)
             except (TypeError, RuntimeError):

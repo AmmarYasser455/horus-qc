@@ -25,6 +25,7 @@ Horus QC is made for teams that **digitise and correct building footprints and r
 
 - **1 Check** lists the topology problems in your grid by type. Tick **Live** and the list follows your edits: problems in what you change appear by themselves, without pressing Check. Click a problem to zoom to it and read what to do.
 - **2 Edit log** records every edit you save to your buildings and roads, with its time and grid cell, and counts them against your daily target.
+- **Imagery** puts satellite imagery under your layers and switches between sources in one click: Esri World Imagery, plus Google, Bing or any imagery saved in your QGIS.
 - **Google Earth** makes Google Earth Pro follow the QGIS map.
 
 It's the QGIS successor of [OVC (Overlap Violation Checker)](https://github.com/AmmarYasser455/ovc), rewritten in pure PyQGIS, so there's **nothing to `pip install`** and it works offline.
@@ -91,6 +92,12 @@ Every time you **save** your edits, Horus logs each building and road you added,
 ### ⚙ Settings
 Your name, the daily target, live checks, your grid layer's ID / date / buildings fields and how long a grid lasts, which problems to look for, and every threshold. You only need it to tune Horus to your project.
 
+### Imagery
+Press **Imagery** at the top of the panel and pick a source. Horus shows it under all your layers, one source at a time, and **Next imagery** (Vector › Horus QC, give it a shortcut in *Settings › Keyboard Shortcuts*) switches to the next one, so you can compare the imagery over the same building.
+
+- **Esri World Imagery** is built in (free, with Esri's attribution).
+- **Google, Bing or your organisation's imagery**: Horus lists every tile connection saved in QGIS. Add one once in the Browser panel: right-click **XYZ Tiles › New Connection…**, name it and paste the tile URL your team uses. Horus ships no Google or Bing addresses, so use them under the terms your organisation has with the provider.
+
 ### Google Earth Pro (experimental)
 Open Google Earth Pro yourself first, then press **Google Earth** at the top of the panel: Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position. You can give it a keyboard shortcut: **Settings › Keyboard Shortcuts**, search *Horus*.
 
@@ -109,7 +116,7 @@ Everything is measured in **metres**, even when your data is in degrees (EPSG:43
 
 ## Privacy
 
-Horus QC makes **no network requests**. Everything runs locally on the layers in your project. With the Google Earth sync on, Google Earth itself downloads imagery of the area you look at.
+Horus QC makes **no network requests**. Everything runs locally on the layers in your project. When you show imagery, QGIS downloads the tiles of the area on screen from that imagery's provider; with the Google Earth sync on, Google Earth itself downloads imagery of the area you look at.
 
 ## Your data and database
 
