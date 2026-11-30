@@ -19,7 +19,6 @@ from qgis.core import (
 from ..compat import GEOS_VALIDATOR
 from .catalog import CHECKS, SEVERITY_RANK
 from .geomutils import (
-    corner_report,
     endpoints,
     expand,
     line_parts,
@@ -72,6 +71,14 @@ class QcError:
     def key(self):
         return "%s|%s|%s|%s" % (self.check, self.layer_id, self.fid, self.fid2)
 
+    @property
+    def keys(self):
+        """This problem's key, and its key seen from the other feature of a same-layer pair:
+        a live check reports a pair on the edited feature, a full check on either one."""
+        if self.fid2 is None or (self.other_layer_id and self.other_layer_id != self.layer_id):
+            return (self.key,)
+        return self.key, "%s|%s|%s|%s" % (self.check, self.layer_id, self.fid2, self.fid)
+
 
 @dataclass
 class Job:
@@ -85,7 +92,6 @@ class Job:
     grid_geoms: list = field(default_factory=list)  # grid CRS
     edge_geoms: list = field(default_factory=list)  # grid_crs, where the data is cut
     ignored: set = field(default_factory=set)
-    reference: LayerData = None  # footprints that only point at places to look
 
 
 # --------------------------------------------------------------------------- run
@@ -134,14 +140,11 @@ def run_job(job, progress=None, is_cancelled=None):
 
     if job.buildings is not None:
         errors += _building_checks(job, b_m, r_m, grids_m, lambda f, m="": tick(0.05 + 0.6 * f, m))
-    if job.buildings is not None and job.reference is not None:
-        errors += _candidate_checks(job, b_m, metric_geoms(job.reference))
-        tick(0.65, "Compared with the reference layer")
     if job.roads is not None:
         errors += _road_checks(job, r_m, edge_m, lambda f, m="": tick(0.65 + 0.35 * f, m))
 
     for e in errors:
-        if e.key in job.ignored:
+        if any(k in job.ignored for k in e.keys):
             e.status = "ignored"
     errors.sort(key=lambda e: (SEVERITY_RANK[e.severity], e.check, e.layer_name, e.fid))
     tick(1.0, "Done")
@@ -185,27 +188,6 @@ def _index(geoms):
     return idx
 
 
-# --------------------------------------------------------------------------- candidates
-def _candidate_checks(job, b_m, ref_m):
-    """Places where the buildings and the reference disagree. Never a shape to copy."""
-    tol = job.settings.ref_tolerance_m
-    mine, ref = _usable_polygons(b_m), _usable_polygons(ref_m)
-    out = []
-    for key, ld, own, others, other_id, msg in (
-            ("c_new", job.reference, ref, mine, job.buildings.layer_id, "Reference building of %.0f m² with nothing here"),
-            ("c_removed", job.buildings, mine, ref, job.reference.layer_id, "Building of %.0f m² not in the reference")):
-        add, idx = _Emitter(job, ld), _index(others)
-        for fid in sorted(ld.scope):
-            g = own.get(fid)
-            if g is None or g.area() < job.settings.min_area_m2:
-                continue
-            near = idx.intersects(expand(g.boundingBox(), tol))
-            if not any(g.distance(others[c]) <= tol for c in near):
-                add(key, fid, g, msg % g.area(), other=other_id, value=g.area())
-        out += add.out
-    return out
-
-
 # --------------------------------------------------------------------------- buildings
 def _building_checks(job, gm, roads_m, grids_m, tick):
     s = job.settings
@@ -239,21 +221,6 @@ def _building_checks(job, gm, roads_m, grids_m, tick):
             polys = sorted(polygon_parts(g), key=lambda p: p.area())
             marker = safe_point(polys[0]) if polys else safe_point(g)
             add("b_multipart", fid, marker, "%d separate polygons in one feature" % parts, value=parts)
-        area = g.area() if valid else polygonal(g.makeValid()).area()
-        if area < s.min_area_m2:
-            add("b_tiny", fid, g, "Area %.1f m² (minimum %g m²)" % (area, s.min_area_m2), value=area)
-        elif area > s.max_area_m2:
-            add("b_huge", fid, g, "Area %.0f m² (maximum %g m²)" % (area, s.max_area_m2), value=area)
-        if valid and ("b_spike" in en or "b_not_square" in en):
-            spikes, wobbly = corner_report(g, s.spike_angle_deg, s.square_min_dev_deg, s.square_max_dev_deg)
-            if spikes:
-                add("b_spike", fid, QgsGeometry.fromMultiPointXY(spikes),
-                    "%d spike vertex(es) sharper than %g°" % (len(spikes), s.spike_angle_deg),
-                    value=len(spikes))
-            elif wobbly:
-                add("b_not_square", fid, QgsGeometry.fromMultiPointXY(wobbly),
-                    "%d corner(s) %g–%g° off square" % (len(wobbly), s.square_min_dev_deg, s.square_max_dev_deg),
-                    value=len(wobbly))
 
     usable = _usable_polygons(gm)
     in_scope = ld.scope
@@ -314,13 +281,11 @@ def _building_checks(job, gm, roads_m, grids_m, tick):
                         add("b_gap", t, line, "%.2f m gap to building %s" % (d, o), fid2=o, value=d)
 
     # ---- building vs road
-    if roads_m and ("b_on_road" in en or "b_road_setback" in en):
+    if roads_m and "b_on_road" in en:
         roads = {fid: g for fid, g in roads_m.items() if g is not None and not g.isNull() and not g.isEmpty()}
         ridx = _index(roads)
         bufs = {}
         rb = max(s.road_buffer_m, 0.01)
-        setback = s.road_setback_m if "b_road_setback" in en else 0.0
-        reach = max(rb, setback)
         road_layer = job.roads.layer_id if job.roads else ""
         for i, fid in enumerate(scope):
             if i % 250 == 0:
@@ -329,8 +294,7 @@ def _building_checks(job, gm, roads_m, grids_m, tick):
             if g is None:
                 continue
             best = (0.0, None, None)
-            near = (None, None)
-            for rid in ridx.intersects(expand(g.boundingBox(), reach)):
+            for rid in ridx.intersects(expand(g.boundingBox(), rb)):
                 rg = roads[rid]
                 d = g.distance(rg)
                 if d < rb:
@@ -340,16 +304,10 @@ def _building_checks(job, gm, roads_m, grids_m, tick):
                     a = inter.area() if not inter.isNull() else 0.0
                     if a > best[0]:
                         best = (a, rid, inter)
-                elif setback and d < setback and (near[0] is None or d < near[0]):
-                    near = (d, rid)
             if best[1] is not None and best[0] >= s.road_min_overlap_m2:
                 add("b_on_road", fid, best[2],
                     "%.1f m² inside the corridor of road %s (±%g m)" % (best[0], best[1], s.road_buffer_m),
                     fid2=best[1], other=road_layer, value=best[0])
-            elif near[1] is not None:
-                add("b_road_setback", fid, g.shortestLine(roads[near[1]]),
-                    "%.1f m from road %s (set-back %g m)" % (near[0], near[1], setback),
-                    fid2=near[1], other=road_layer, value=near[0])
 
     # ---- building vs grid
     if grids_m and ("b_crosses_grid" in en or "b_outside_grid" in en):
@@ -406,9 +364,6 @@ def _road_checks(job, rm, edge_m, tick):
         parts = part_count(g)
         if parts >= 2:
             add("r_multipart", fid, g, "%d separate lines in one feature" % parts, value=parts)
-        length = g.length()
-        if length < s.min_road_length_m:
-            add("r_short", fid, g, "%.2f m long (minimum %g m)" % (length, s.min_road_length_m), value=length)
         if "r_self_intersection" in en and not g.isSimple():
             ip = self_crossing_point(g)
             marker = QgsGeometry.fromPointXY(ip) if ip is not None else safe_point(g)

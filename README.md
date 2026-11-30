@@ -8,8 +8,8 @@
 <h1 align="center">Horus QC</h1>
 
 <p align="center">
-  <b>Simple building &amp; road quality control for grid-based digitising in QGIS</b><br>
-  1 Check your grid · 2 Review every building with the keyboard
+  <b>Live topology checks and an edit log for building &amp; road digitising in QGIS</b><br>
+  1 Check: problems appear while you edit · 2 Edit log: your saved work and daily target
 </p>
 
 <p align="center">
@@ -21,16 +21,18 @@
 
 ---
 
-Horus QC is made for teams that **review building footprints and roads against satellite imagery, one grid cell at a time**. The panel has two tabs, each with one big button:
+Horus QC is made for teams that **digitise and correct building footprints and roads from satellite imagery, one grid cell at a time**. It does three things:
 
-- **1 Check** finds the problems in your grid and lists them by type. Click a problem to zoom to it and read what to do.
-- **2 Review** walks you through every building in your grid. Press **1–9** to move a building from its roof to its base, then **A** to approve it.
+- **1 Check** lists the topology problems in your grid by type. Tick **Live** and the list follows your edits: problems in what you change appear by themselves, without pressing Check. Click a problem to zoom to it and read what to do.
+- **2 Edit log** records every edit you save to your buildings and roads, with its time and grid cell, and counts them against your daily target.
+- **Imagery** puts satellite imagery under your layers and switches between sources in one click: Esri World Imagery, plus Google, Bing or any imagery saved in your QGIS.
+- **Google Earth** makes Google Earth Pro follow the QGIS map.
 
 It's the QGIS successor of [OVC (Overlap Violation Checker)](https://github.com/AmmarYasser455/ovc), rewritten in pure PyQGIS, so there's **nothing to `pip install`** and it works offline.
 
-| 1 Check | 2 Review | ⚙ Settings |
+| 1 Check | 2 Edit log | ⚙ Settings |
 |---|---|---|
-| <img src="docs/check-tab.png" width="260"> | <img src="docs/review-tab.png" width="260"> | <img src="docs/settings.png" width="300"> |
+| <img src="docs/check-tab.png" width="260"> | <img src="docs/log-tab.png" width="260"> | <img src="docs/settings.png" width="260"> |
 
 ## Install
 
@@ -53,7 +55,7 @@ Open the panel with the 👁 toolbar icon or **Ctrl+Alt+H**.
 ### 1 Check
 1. Horus picks your **Buildings**, **Roads** and **Grid** layers by their names; change them if needed.
 2. Select your grid cell on the map. **Area: Auto** checks your selected grid cells, or the map view if none are selected.
-3. Press **▶ Check**.
+3. Press **▶ Check**, or tick **Live** (see below).
 4. Problems are grouped by type, most serious first. Click one, or use **Previous / Next**, to zoom to it:
    - the feature is outlined in orange;
    - the other feature involved is dashed purple;
@@ -62,40 +64,44 @@ Open the panel with the 👁 toolbar icon or **Ctrl+Alt+H**.
    The box below the list explains the problem and **what to do**.
 5. Not a real problem? Press **Ignore**. It stays hidden on the next check too.
 
-### 2 Review
-1. Press **▶ Start review**.
-2. Click the map once so it receives your keys.
-3. Press **K**, click a roof corner, then the same corner at the base. Horus remembers this lean per floor for the grid.
-4. For each building:
+**Live checks.** Tick **Live: show problems while I edit**. Horus first checks your area once, then, a moment after each edit, checks the buildings and roads you changed again (and the buildings next to a road you moved) and updates the list by itself:
 
-| Key | What it does |
-|---|---|
-| **A** | approve → next building (Shift = the whole group) |
-| **S / D** | skip / back |
-| **F** | flag a problem → next building |
-| **G** | group similar neighbours (again = more, Shift = none): the moves below then apply to all of them |
-| **H** | same move again |
-| **J** | Google Earth Pro follows the map, on/off |
-| **K** | pick the lean |
-| **L** | remove the review mark |
-| **1 – 9** | move the building to its base (number of floors) |
-| **Arrows** | small move (with Shift: bigger move) |
-| **Ctrl+Z** | undo a move |
+- a new problem flashes red on the map and is added to the list;
+- a problem you fixed leaves the list;
+- deleting a feature removes its problems, and Ctrl+Z brings them back;
+- the map never jumps away from where you are editing.
 
-While review runs these keys win over QGIS shortcuts. Stop review and your own shortcuts work again.
+Every check runs live except **Road not connected to network**, which needs the whole road network: press Check for that one. Live stays on until you untick it, also after restarting QGIS.
 
-The **Today** box counts different buildings you reviewed or edited (edits count once you save them, so undone work doesn't), and **Grid done** counts finished grids. **Export today's report** writes a CSV and a summary. While you edit, Horus warns you instantly if a building now overlaps a neighbour, sits on a road or crosses the grid edge.
+### 2 Edit log
+Every time you **save** your edits, Horus logs each building and road you added, changed or deleted, with the time, your name and the grid cell it lies in (the grid layer's display name, set in its *Layer Properties › Display*). Undone or discarded edits are never logged, and editing the same building twice counts it once.
+
+- **Today** shows your progress towards the daily target (buildings, or buildings and roads, in ⚙ Settings), new / changed / deleted buildings and roads, and finished grids. **Grid done** counts the selected grid cell, or the one at the map centre (press again to undo).
+- **Saved edits today** lists every edit, newest first. Double-click one to zoom to it.
+- **Your grids** lists the grids handed out to you in the last 24 hours, soonest to expire first:
+
+  | Grid | Buildings | Edited | Left | Time left |
+  |---|---|---|---|---|
+  | the grid's ID | its number of buildings, from the grid table | different buildings you saved in it since it was handed out | Buildings − Edited | until it expires (24 hours after its date) |
+
+  It updates by itself when you save, when the grid table changes and every minute. Expired grids stay listed in grey for a day. Double-click a grid to zoom to it.
+
+  Horus finds the **ID**, **date** and **buildings count** fields of your grid layer by their names (for example `grid_no`, `date` / `تاريخ`, `buildings` / `عدد_المباني`); pick them yourself in ⚙ Settings › *Your grids* if needed, and change the 24 hours there too. A date without a time starts at midnight. If the grid table has no count, Horus counts the buildings whose centre lies in the grid. If it has no date field, the grids on the map view are listed.
+- **Export today's report** writes a CSV of the edits and a summary per grid (buildings and roads edited, buildings in the grid).
 
 ### ⚙ Settings
-Your name, the daily target, the arrow key step, zooming, instant warnings, which problems to look for, and every threshold. You only need it to tune Horus to your project.
+Your name, the daily target, live checks, your grid layer's ID / date / buildings fields and how long a grid lasts, which problems to look for, and every threshold. You only need it to tune Horus to your project.
+
+### Imagery
+Press **Imagery** at the top of the panel and pick a source. Horus shows it under all your layers, one source at a time, and **Next imagery** (Vector › Horus QC, give it a shortcut in *Settings › Keyboard Shortcuts*) switches to the next one, so you can compare the imagery over the same building.
+
+- **Esri World Imagery** is built in (free, with Esri's attribution).
+- **Google, Bing or your organisation's imagery**: Horus lists every tile connection saved in QGIS. Add one once in the Browser panel: right-click **XYZ Tiles › New Connection…**, name it and paste the tile URL your team uses. Horus ships no Google or Bing addresses, so use them under the terms your organisation has with the provider.
 
 ### Google Earth Pro (experimental)
-Open Google Earth Pro yourself first. Press **J** and Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position.
+Open Google Earth Pro yourself first, then press **Google Earth** at the top of the panel: Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position. You can give it a keyboard shortcut: **Settings › Keyboard Shortcuts**, search *Horus*.
 
-### Possible new and demolished buildings
-Choose a **Reference layer** in ⚙ Settings (for example Google Open Buildings, saved on your computer). Check then lists places where it and your layer disagree. They are only places to look: never copy a reference shape.
-
-## What it looks for (30 checks)
+## What it looks for (22 topology checks)
 
 Everything is measured in **metres**, even when your data is in degrees (EPSG:4326).
 
@@ -105,19 +111,16 @@ Everything is measured in **metres**, even when your data is in degrees (EPSG:43
 | Several buildings in one feature · Duplicate building | Several roads in one feature · Duplicate road |
 | Building inside another · Overlapping buildings | Roads on top of each other |
 | Thin overlap on a shared wall · Tiny gap between buildings | Road stops short of junction · Road runs past junction |
-| Building too small · Building unusually large | Dead end (T-junctions count as connected) |
-| Corners almost square · Spike in the outline | Road not connected to network |
-| Building on road · Building very close to road (off by default) | Very short road piece |
-| Building crosses grid edge · Building outside all grids | |
-| Possible new building · Possible demolished building (with a reference layer) | |
+| Building on road | Dead end (T-junctions count as connected; road ends on the edge of your grid cells are fine) |
+| Building crosses grid edge · Building outside all grids | Road not connected to network (Check only) |
 
 ## Privacy
 
-Horus QC makes **no network requests**. Everything runs locally on the layers in your project. With the Google Earth sync on, Google Earth itself downloads imagery of the area you look at.
+Horus QC makes **no network requests**. Everything runs locally on the layers in your project. When you show imagery, QGIS downloads the tiles of the area on screen from that imagery's provider; with the Google Earth sync on, Google Earth itself downloads imagery of the area you look at.
 
 ## Your data and database
 
-Horus **never** adds or changes fields, tables or indexes, and **never saves edits for you**. It reads layers, and its moves go into the normal QGIS edit session, where you undo or save them. Review marks and counts are kept in a private file in your QGIS profile, with no geometry, coordinates or connection details. A test fails the build if code that could do otherwise is added.
+Horus **never** adds or changes fields, tables or indexes, **never edits your features** and **never saves edits for you**. It only reads layers. The edit log is kept in a private file in your QGIS profile, with no geometry, coordinates or connection details: layers are stored as a hash of where they come from, features by their primary key, grid cells by their name. A test fails the build if code that could do otherwise is added.
 
 ## Development
 
@@ -136,8 +139,8 @@ CI runs the tests on QGIS 3.40 and 3.44 (Qt5) and the latest QGIS (Qt6).
 
 ```
 horus_qc/
-  core/        pure-PyQGIS engine: checks, review state (no UI)
-  ui/          panel, settings window, map markers, review map tool, instant checks
+  core/        pure-PyQGIS engine: checks, edit log, settings (no UI)
+  ui/          panel, settings window, map markers, live checks, Google Earth
   plugin.py    toolbar / menu wiring
 tests/         engine + headless UI tests
 ```

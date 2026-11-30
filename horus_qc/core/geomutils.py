@@ -1,6 +1,4 @@
-"""Geometry helpers shared by the checks and the review tools."""
-
-import math
+"""Geometry helpers shared by the checks and the live checker."""
 
 from qgis.core import (
     QgsCoordinateReferenceSystem,
@@ -134,100 +132,6 @@ def safe_point(geom):
     if not p.isNull() and not p.isEmpty():
         return p
     return QgsGeometry.fromPointXY(geom.boundingBox().center())
-
-
-# ---------------------------------------------------------------- rings & angles
-def polygon_rings(geom):
-    """[[ring, ...] per part] as lists of QgsPointXY (closing point kept)."""
-    if geom.isMultipart():
-        return [list(map(list, poly)) for poly in geom.asMultiPolygon()]
-    return [list(map(list, geom.asPolygon()))]
-
-
-def _signed_area(pts):
-    a = 0.0
-    n = len(pts)
-    for i in range(n):
-        x1, y1 = pts[i].x(), pts[i].y()
-        x2, y2 = pts[(i + 1) % n].x(), pts[(i + 1) % n].y()
-        a += x1 * y2 - x2 * y1
-    return a / 2.0
-
-
-def open_ring(ring):
-    """Drop the closing point and consecutive duplicates."""
-    pts = []
-    for p in ring:
-        if not pts or (abs(p.x() - pts[-1].x()) > 1e-9 or abs(p.y() - pts[-1].y()) > 1e-9):
-            pts.append(QgsPointXY(p))
-    if len(pts) > 1 and pts[0].compare(pts[-1], 1e-9):
-        pts.pop()
-    return pts
-
-
-def interior_angles(pts):
-    """Interior angle (degrees, 0..360) at each vertex of an open ring."""
-    n = len(pts)
-    if n < 3:
-        return []
-    orient = 1.0 if _signed_area(pts) >= 0 else -1.0
-    out = []
-    for i in range(n):
-        a, b, c = pts[i - 1], pts[i], pts[(i + 1) % n]
-        h1 = math.atan2(b.y() - a.y(), b.x() - a.x())
-        h2 = math.atan2(c.y() - b.y(), c.x() - b.x())
-        turn = math.degrees(h2 - h1)
-        while turn <= -180.0:
-            turn += 360.0
-        while turn > 180.0:
-            turn -= 360.0
-        out.append(180.0 - turn * orient)
-    return out
-
-
-def simplify_ring(pts, min_seg=0.05, straight_tol=5.0):
-    """Remove tiny segments and almost-straight vertices (metric coordinates)."""
-    pts = list(pts)
-    changed = True
-    while changed and len(pts) > 3:
-        changed = False
-        n = len(pts)
-        for i in range(n):
-            a, b = pts[i - 1], pts[i]
-            if a.distance(b) < min_seg:
-                del pts[i]
-                changed = True
-                break
-        if changed:
-            continue
-        angles = interior_angles(pts)
-        for i, ang in enumerate(angles):
-            if abs(ang - 180.0) < straight_tol:
-                del pts[i]
-                changed = True
-                break
-    return pts
-
-
-def corner_report(geom, spike_deg, sq_min, sq_max):
-    """Return (spikes, wobbly) lists of QgsPointXY for a metric polygon geometry."""
-    spikes, wobbly = [], []
-    for part in polygon_rings(geom):
-        for ring in part[:1]:  # exterior ring only
-            raw = simplify_ring(open_ring(ring), straight_tol=0.0)  # drop tiny segments only
-            for p, ang in zip(raw, interior_angles(raw)):
-                if ang < spike_deg or ang > 360.0 - spike_deg:
-                    spikes.append(p)
-            pts = simplify_ring(raw)
-            if len(pts) < 4:
-                continue
-            for p, ang in zip(pts, interior_angles(pts)):
-                if ang < spike_deg or ang > 360.0 - spike_deg:
-                    continue
-                dev = min(abs(ang - 90.0), abs(ang - 270.0))
-                if sq_min < dev < sq_max:
-                    wobbly.append(p)
-    return spikes, wobbly
 
 
 # ---------------------------------------------------------------- lines

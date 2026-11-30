@@ -1,4 +1,4 @@
-"""Private review file, saved-edit counts, block moves, Google Earth files, candidates, and the no-table-change guard."""
+"""Private edit log, saved-edit counting per grid, Google Earth files, settings upgrade, and the no-table-change guard."""
 
 import ast
 import os
@@ -8,20 +8,16 @@ import tempfile
 import time
 import unittest
 
-from qgis.PyQt.QtCore import QCoreApplication, Qt
+from qgis.PyQt.QtCore import QCoreApplication, QSettings
 from qgis.core import (
-    QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsPointXY, QgsProject, QgsRectangle, QgsVectorFileWriter,
-    QgsVectorLayer,
+    QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsProject, QgsRectangle, QgsVectorFileWriter, QgsVectorLayer,
 )
 from qgis.gui import QgsMapCanvas
 
-from horus_qc.core.block import grow_block
-from horus_qc.core.engine import run_job
-from horus_qc.core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED, SCOPE_SELECTED, build_job
-from horus_qc.core.review import today_text
-from horus_qc.core.settings import PREFIX, QcSettings
-from horus_qc.core.store import LocalStore, keys_for, layer_identity
-from horus_qc.core.worklog import WorkTracker
+from horus_qc.core.jobs import SCOPE_ALL
+from horus_qc.core.settings import OBSOLETE, PREFIX, QcSettings
+from horus_qc.core.store import BUILDING, ROAD, LocalStore, keys_for, layer_identity
+from horus_qc.core.worklog import WorkTracker, today_text
 from horus_qc.ui.earth import EarthSync, camera_for
 from tests.fixtures import fid_of, make_layer, sq
 
@@ -35,21 +31,21 @@ def spin(seconds):
         time.sleep(0.01)
 
 
-def gpkg(wkts, folder):
-    mem = make_layer("building", wkts)
-    path = os.path.join(folder, "b.gpkg")
+def gpkg(wkts, folder, kind="building", name="b"):
+    mem = make_layer(kind, wkts)
+    path = os.path.join(folder, name + ".gpkg")
     opts = QgsVectorFileWriter.SaveVectorOptions()
-    opts.layerName = "b"
+    opts.layerName = name
     QgsVectorFileWriter.writeAsVectorFormatV3(mem, path, QgsProject.instance().transformContext(), opts)
     QgsProject.instance().removeMapLayer(mem.id())
-    lyr = QgsVectorLayer(path + "|layername=b", "b", "ogr")
+    lyr = QgsVectorLayer(path + "|layername=" + name, name, "ogr")
     assert lyr.isValid()
     QgsProject.instance().addMapLayer(lyr)
     return lyr
 
 
 class DatabaseGuard(unittest.TestCase):
-    """The user's database is off limits: Horus may read layers and edit the normal, undoable edit buffer. Nothing else."""
+    """The user's data is off limits: Horus only reads layers. It never edits, saves or changes a table."""
 
     FORBIDDEN = {
         "addAttribute", "addAttributes", "deleteAttribute", "deleteAttributes", "renameAttribute", "renameAttributes",
@@ -57,6 +53,8 @@ class DatabaseGuard(unittest.TestCase):
         "truncate", "executeSql", "executeSQL", "createConnection", "createVectorTable", "dropVectorTable", "setDataSource",
         "setSubsetString", "deleteFeature", "deleteFeatures", "addFeature", "addFeatures", "changeGeometryValues",
         "changeFeatures", "setTransactionMode", "setAutoTransaction", "importLayer", "exportLayer",
+        # Horus only reads: it never edits a feature, even undoably
+        "changeGeometry", "startEditing", "beginEditCommand", "endEditCommand", "rollBack",
     }
     # Horus's own in-memory marker layer, and the QgsSpatialIndex used while checking
     ALLOWED = {("ui/markers.py", "addFeatures"), ("ui/markers.py", "deleteFeatures"), ("core/engine.py", "addFeature")}
@@ -108,14 +106,17 @@ class DatabaseGuard(unittest.TestCase):
             dock = plugin.dock
             dock.cb_buildings.setLayer(lyr)
             dock.cb_area.setCurrentIndex(dock.cb_area.findData(SCOPE_ALL))
-            self.assertTrue(dock.start_review())
-            rc = dock.review
-            rc.on_key(Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier)
-            rc.on_key(Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier)
-            rc.on_key(Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier)
-            self.assertTrue(lyr.isModified())  # the move waits in the edit buffer...
-            self.assertEqual(rows(), before)  # ...and nothing was saved for the user
+            dock.chk_live.setChecked(True)
+            spin(0.3)
+            lyr.startEditing()
+            g = QgsGeometry(lyr.getFeature(1).geometry())
+            g.translate(15, 0)  # onto building b: a live problem
+            lyr.changeGeometry(1, g)
+            spin(0.8)
+            self.assertIn("b_overlap", [e.check for e in dock.errors])
+            self.assertEqual(rows(), before)  # the move waits in the edit buffer, nothing was saved
             lyr.rollBack()
+            dock.chk_live.setChecked(False)
             plugin.unload()
             self.assertEqual((dump(), rows()), (schema, before))
             QgsProject.instance().removeAllMapLayers()
@@ -130,24 +131,28 @@ class Store(unittest.TestCase):
     def tearDown(self):
         self.store.close()
 
-    def test_survives_restart_and_counts_once(self):
-        day = today_text()
-        self.store.set_status("L", ["pk:1", "pk:2"], "approved", "me", day + " 08:00:00")
-        self.store.set_status("L", ["pk:1"], "approved", "me", day + " 09:00:00")
-        self.store.set_status("L", ["pk:3"], "flagged", "me", "2000-01-01 09:00:00")
-        again = LocalStore(self.store.path)
-        self.assertEqual(again.statuses("L"), {"pk:1": "approved", "pk:2": "approved", "pk:3": "flagged"})
-        t = again.today(day)
-        self.assertEqual((t["approved"], t["flagged"], t["reviewed"]), (2, 0, 2))
-        again.close()
+    def log(self, *rows):
+        self.store.log_edits([(today_text() + " " + t, "me", layer, kind, "name", feat, action, grid)
+                              for t, layer, kind, feat, action, grid in rows])
 
-    def test_worked_is_the_union_and_new_then_changed_is_one(self):
-        day = today_text()
-        self.store.set_status("L", ["pk:1"], "approved", "me", day + " 08:00:00")
-        self.store.add_work(day, "L", "changed", ["pk:1", "pk:2", "pk:9"])
-        self.store.add_work(day, "L", "added", ["pk:9"])
-        t = self.store.today(day)
-        self.assertEqual((t["added"], t["changed"], t["edited"], t["worked"]), (1, 2, 3, 3))
+    def test_survives_restart_and_counts_each_feature_once(self):
+        self.log(("08:00:00", "B", BUILDING, "pk:1", "changed", "A1"),
+                 ("09:00:00", "B", BUILDING, "pk:1", "changed", "A1"),
+                 ("09:10:00", "B", BUILDING, "pk:2", "added", "A1"),
+                 ("09:20:00", "B", BUILDING, "pk:2", "changed", "A1"),  # new then changed: one new building
+                 ("09:30:00", "B", BUILDING, "pk:3", "changed", "A2"),
+                 ("09:40:00", "B", BUILDING, "pk:3", "deleted", "A2"),  # changed then deleted: deleted
+                 ("10:00:00", "R", ROAD, "pk:1", "added", "A1"))
+        again = LocalStore(self.store.path)
+        t = again.today(today_text())
+        self.assertEqual(t[BUILDING], {"added": 1, "changed": 1, "deleted": 1, "edited": 3})
+        self.assertEqual(t[ROAD], {"added": 1, "changed": 0, "deleted": 0, "edited": 1})
+        self.assertEqual(again.by_grid(today_text()), {"A1": {BUILDING: 2, ROAD: 1}, "A2": {BUILDING: 1, ROAD: 0}})
+        rows = again.edits_on(today_text())
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(rows[0][0], today_text() + " 10:00:00")  # newest first
+        self.assertEqual(again.today("2000-01-01")[BUILDING]["edited"], 0)
+        again.close()
 
     def test_grids(self):
         self.store.set_grid_done("2026-01-01", "G", "pk:5")
@@ -161,8 +166,28 @@ class Store(unittest.TestCase):
         open(blocker, "w").close()
         s = LocalStore(os.path.join(blocker, "review.sqlite"))
         self.assertFalse(s.persistent)
-        s.set_status("L", ["pk:1"], "approved", "me", today_text() + " 08:00:00")
-        self.assertEqual(s.today(today_text())["approved"], 1)
+        s.log_edits([(today_text() + " 08:00:00", "me", "L", BUILDING, "b", "pk:1", "changed", "")])
+        self.assertEqual(s.today(today_text())[BUILDING]["changed"], 1)
+        s.close()
+
+    def test_saved_buildings_from_1x_are_kept(self):
+        path = os.path.join(self.dir, "old.sqlite")
+        db = sqlite3.connect(path)
+        db.executescript("""
+            CREATE TABLE status (layer TEXT, feat TEXT, status TEXT, reviewer TEXT, time TEXT, PRIMARY KEY (layer, feat));
+            CREATE TABLE work (day TEXT, layer TEXT, feat TEXT, kind TEXT, PRIMARY KEY (day, layer, feat, kind));
+            CREATE TABLE grids (day TEXT, layer TEXT, cell TEXT, PRIMARY KEY (layer, cell));""")
+        db.executemany("INSERT INTO work VALUES (?,?,?,?)", [(today_text(), "B", "pk:1", "changed"),
+                                                             (today_text(), "B", "pk:2", "added")])
+        db.execute("INSERT INTO grids VALUES (?,?,?)", (today_text(), "G", "pk:9"))
+        db.commit()
+        db.close()
+        s = LocalStore(path)
+        t = s.today(today_text())
+        self.assertEqual((t[BUILDING]["edited"], t["grids"]), (2, 1))
+        s.close()
+        s = LocalStore(path)  # opening again doesn't count them twice
+        self.assertEqual(s.today(today_text())[BUILDING]["edited"], 2)
         s.close()
 
     def test_identity_ignores_login_and_filter_and_hides_the_server(self):
@@ -172,7 +197,7 @@ class Store(unittest.TestCase):
         c = QgsVectorLayer(src % ("d", "u1", "secret", "archive", ""), "c", "postgres")
         self.assertEqual(layer_identity(a), layer_identity(b))
         self.assertNotEqual(layer_identity(a), layer_identity(c))
-        self.store.set_status(layer_identity(a), ["pk:1"], "approved", "me", today_text() + " 08:00:00")
+        self.store.log_edits([(today_text() + " 08:00:00", "me", layer_identity(a), BUILDING, "b", "pk:1", "changed", "")])
         with open(self.store.path, "rb") as fh:
             raw = fh.read()
         for secret in (b"srv.internal", b"secret", b"u1", b"5432"):
@@ -185,25 +210,31 @@ class SavedEdits(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.store = LocalStore(os.path.join(self.dir, "review.sqlite"))
         self.lyr = gpkg({"a": sq(0, 0, 10), "b": sq(20, 0, 10), "c": sq(40, 0, 10)}, self.dir)
-        self.w = WorkTracker(self.store)
-        self.w.watch(self.lyr)
+        self.roads = gpkg({"r1": "LINESTRING(0 30, 50 30)", "r2": "LINESTRING(0 40, 50 40)"}, self.dir, "road", "r")
+        self.grid = make_layer("grid", {"West": "POLYGON((-10 -10, 25 -10, 25 50, -10 50, -10 -10))",
+                                        "East": "POLYGON((25 -10, 100 -10, 100 50, 25 50, 25 -10))"})
+        self.grid.setDisplayExpression('"name"')
+        self.w = WorkTracker(self.store, lambda: "Mona")
+        self.w.watch(self.lyr, self.roads, self.grid)
 
     def tearDown(self):
-        self.w.watch(None)
-        if self.lyr.isEditable():
-            self.lyr.rollBack()
+        self.w.watch(None, None)
+        for lyr in (self.lyr, self.roads):
+            if lyr.isEditable():
+                lyr.rollBack()
         QgsProject.instance().removeAllMapLayers()
         self.store.close()
 
-    def counts(self):
-        t = self.store.today(today_text())
+    def counts(self, kind=BUILDING):
+        t = self.store.today(today_text())[kind]
         return t["added"], t["changed"], t["deleted"]
 
-    def move(self, label, dx=1):
-        fid = fid_of(self.lyr, label)
-        g = QgsGeometry(self.lyr.getFeature(fid).geometry())
+    def move(self, label, dx=1, lyr=None):
+        lyr = lyr or self.lyr
+        fid = fid_of(lyr, label)
+        g = QgsGeometry(lyr.getFeature(fid).geometry())
         g.translate(dx, 0)
-        self.assertTrue(self.lyr.changeGeometry(fid, g))
+        self.assertTrue(lyr.changeGeometry(fid, g))
 
     def add(self):
         f = QgsFeature(self.lyr.fields())
@@ -232,6 +263,21 @@ class SavedEdits(unittest.TestCase):
         self.lyr.commitChanges()
         self.assertEqual(self.counts(), (1, 1, 1))
 
+    def test_roads_are_logged_too_with_their_grid_cell_and_editor(self):
+        self.roads.startEditing()
+        self.move("r1", 0.5, self.roads)
+        self.assertTrue(self.roads.commitChanges())
+        self.lyr.startEditing()
+        self.move("a")
+        self.move("c")
+        self.assertTrue(self.lyr.commitChanges())
+        self.assertEqual(self.counts(ROAD), (0, 1, 0))
+        self.assertEqual(self.counts(), (0, 2, 0))
+        rows = self.store.edits_on(today_text())
+        self.assertEqual({(r[2], r[6]) for r in rows}, {(ROAD, "West"), (BUILDING, "West"), (BUILDING, "East")})
+        self.assertEqual({r[1] for r in rows}, {"Mona"})
+        self.assertEqual(self.store.by_grid(today_text()), {"West": {BUILDING: 1, ROAD: 1}, "East": {BUILDING: 1, ROAD: 0}})
+
     def test_editing_a_building_added_today_is_still_one_building(self):
         self.lyr.startEditing()
         self.add()
@@ -242,9 +288,9 @@ class SavedEdits(unittest.TestCase):
         self.lyr.changeGeometry(fid, g)
         self.lyr.commitChanges()
         self.assertEqual(self.counts(), (1, 0, 0))
-        self.assertEqual(self.store.today(today_text())["edited"], 1)
+        self.assertEqual(self.store.today(today_text())[BUILDING]["edited"], 1)
 
-    def test_counting_failure_never_stops_saving(self):
+    def test_logging_failure_never_stops_saving(self):
         self.store.close()
         self.lyr.startEditing()
         self.move("a", 3)
@@ -269,8 +315,9 @@ class SavedEdits(unittest.TestCase):
             self.assertTrue(self.lyr.commitChanges())
             self.assertEqual(self.counts(), (1, 1, 1))
         finally:
-            if self.lyr.isEditable():
-                self.lyr.rollBack()
+            for lyr in (self.lyr, self.roads):
+                if lyr.isEditable():
+                    lyr.rollBack()
             try:
                 p.setTransactionMode(Qgis.TransactionMode.Disabled)
             except AttributeError:
@@ -280,54 +327,6 @@ class SavedEdits(unittest.TestCase):
         self.assertTrue(self.lyr.primaryKeyAttributes())
         ks = keys_for(self.lyr, self.lyr.primaryKeyAttributes(), [f.id() for f in self.lyr.getFeatures()])
         self.assertTrue(all(k.startswith("pk:") for k in ks.values()), ks)
-
-
-class Block(unittest.TestCase):
-    # a row of similar houses, one much bigger, one across a wide street
-    W = {"a": sq(0, 0, 10), "b": sq(14, 0, 10), "c": sq(28, 0, 11), "big": sq(0, 14, 40), "far": sq(80, 0, 10)}
-
-    def setUp(self):
-        QgsProject.instance().removeAllMapLayers()
-
-    def names(self, lyr, fids):
-        return sorted(lyr.getFeature(f)["name"] for f in fids)
-
-    def check(self, crs="EPSG:32636", wkts=None):
-        lyr = make_layer("building", wkts or self.W, crs=crs)
-        allowed = {f.id() for f in lyr.getFeatures()}
-        seed = fid_of(lyr, "a")
-        one = grow_block(lyr, seed, {seed}, allowed, 6, 2)
-        self.assertEqual(self.names(lyr, one), ["a", "b"])
-        two = grow_block(lyr, seed, one, allowed, 6, 2)
-        self.assertEqual(self.names(lyr, two), ["a", "b", "c"])
-        self.assertEqual(grow_block(lyr, seed, two, allowed, 6, 2), two)
-        self.assertEqual(self.names(lyr, grow_block(lyr, seed, {seed}, allowed - {fid_of(lyr, "b")}, 6, 2)), ["a"])
-
-    def test_metric(self):
-        self.check()
-
-    def test_degrees(self):
-        from qgis.core import QgsCoordinateTransform
-
-        ct = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:32636"), QgsCoordinateReferenceSystem("EPSG:4326"),
-                                    QgsProject.instance())
-        out = {}
-        for k, w in self.W.items():
-            g = QgsGeometry.fromWkt(w)
-            g.translate(500000, 3300000)
-            g.transform(ct)
-            out[k] = g.asWkt(12)
-        self.check("EPSG:4326", out)
-
-    def test_different_floors_stay_out(self):
-        lyr = QgsVectorLayer("Polygon?crs=EPSG:32636&field=name:string&field=floors:integer", "b", "memory")
-        for name, x, fl in (("a", 0, 2), ("b", 14, 2), ("c", 28, 5)):
-            f = QgsFeature(lyr.fields())
-            f.setAttributes([name, fl])
-            f.setGeometry(QgsGeometry.fromWkt(sq(x, 0, 10)))
-            lyr.dataProvider().addFeature(f)
-        allowed = {f.id() for f in lyr.getFeatures()}
-        self.assertEqual(self.names(lyr, grow_block(lyr, fid_of(lyr, "a"), set(), allowed, 50, 2)), ["a", "b"])
 
 
 class Earth(unittest.TestCase):
@@ -384,50 +383,6 @@ class Earth(unittest.TestCase):
             self.assertNotIn("http://1", text)
 
 
-class Candidates(unittest.TestCase):
-    def setUp(self):
-        QgsProject.instance().removeAllMapLayers()
-        self.b = make_layer("building", {"same": sq(0, 0, 10), "shifted": sq(50, 0, 10), "gone": sq(100, 0, 10)})
-        self.ref = make_layer("building", {"r_same": sq(0, 0, 10), "r_shifted": sq(63, 0, 10), "r_new": sq(200, 0, 10),
-                                           "r_tiny": sq(300, 0, 1)}, name="open_buildings")
-        self.g = make_layer("grid", {"cell": "POLYGON((-50 -50, 250 -50, 250 50, -50 50, -50 -50))"})
-
-    def found(self, scope=SCOPE_ALL, ref=True, **kw):
-        s = QcSettings()
-        job = build_job(s, self.b, None, self.g, scope, ref and kw.get("canvas"), reference=self.ref if ref else None)
-        out = {}
-        for e in run_job(job):
-            if e.check.startswith("c_"):
-                lyr = self.ref if e.check == "c_new" else self.b
-                self.assertEqual(e.layer_id, lyr.id())
-                out.setdefault(e.check, []).append(lyr.getFeature(e.fid)["name"])
-        return out
-
-    def test_points_at_new_and_removed(self):
-        self.g.selectAll()
-        self.assertEqual(self.found(SCOPE_GRID_SELECTED), {"c_new": ["r_new"], "c_removed": ["gone"]})
-
-    def test_small_offset_is_the_same_building(self):
-        # r_shifted starts 3 m from "shifted": inside the 5 m tolerance, so neither is reported
-        self.g.selectAll()
-        f = self.found(SCOPE_GRID_SELECTED)
-        self.assertNotIn("shifted", f["c_removed"])
-        self.assertNotIn("r_shifted", f["c_new"])
-
-    def test_other_areas(self):
-        self.assertEqual(self.found(SCOPE_ALL)["c_removed"], ["gone"])
-        self.b.selectByIds([fid_of(self.b, "gone")])
-        self.assertEqual(self.found(SCOPE_SELECTED), {"c_removed": ["gone"]})
-        canvas = QgsMapCanvas()
-        canvas.resize(800, 600)
-        canvas.setDestinationCrs(self.b.crs())
-        canvas.setExtent(QgsRectangle(150, -50, 250, 50))
-        self.assertEqual(self.found(SCOPE_EXTENT, canvas=canvas), {"c_new": ["r_new"]})
-
-    def test_off_without_a_reference(self):
-        self.assertEqual(self.found(SCOPE_ALL, ref=False), {})
-
-
 class BrokenData(unittest.TestCase):
     def test_safe_point_never_raises(self):
         from horus_qc.core.geomutils import safe_point
@@ -445,7 +400,7 @@ class BrokenData(unittest.TestCase):
 
         QgsProject.instance().removeAllMapLayers()
         lyr = make_layer("building", {"a": sq(0, 0, 10)}, crs="EPSG:4326")
-        mk = lambda fid, wkt: QcError("b_tiny", lyr.id(), "b", fid, QgsGeometry.fromWkt(wkt), "m")  # noqa: E731
+        mk = lambda fid, wkt: QcError("b_null", lyr.id(), "b", fid, QgsGeometry.fromWkt(wkt), "m")  # noqa: E731
         layer = ErrorLayer()
         layer.rebuild([mk(1, "POINT(31 30)"), mk(2, "POINT(31 9000)"), mk(3, "POINT(31.1 30)")], QgsCoordinateReferenceSystem("EPSG:32636"))
         self.assertEqual(layer.layer().featureCount(), 2)
@@ -453,19 +408,30 @@ class BrokenData(unittest.TestCase):
 
 
 class SavedSettings(unittest.TestCase):
-    def test_upgrade_turns_new_checks_on_and_keeps_choices(self):
-        from qgis.PyQt.QtCore import QSettings
+    KEYS = ("enabled_checks", "known_checks", "reviewer", "editor", "target_counts", "nudge_m", "stats/2026-01-01")
 
+    def setUp(self):
         s = QSettings()
-        keep = {k: s.value(PREFIX + k) for k in ("enabled_checks", "known_checks")}
-        try:
-            s.remove(PREFIX + "known_checks")
-            s.setValue(PREFIX + "enabled_checks", "b_null,b_overlap")  # as saved by 1.1.0
-            got = QcSettings.load()
-            self.assertEqual(got.enabled_checks, {"b_null", "b_overlap", "c_new", "c_removed"})
-            got.enabled_checks.discard("c_new")
-            got.save()
-            self.assertEqual(QcSettings.load().enabled_checks, {"b_null", "b_overlap", "c_removed"})
-        finally:
-            for k, v in keep.items():
-                s.remove(PREFIX + k) if v is None else s.setValue(PREFIX + k, v)
+        self.keep = {k: s.value(PREFIX + k) for k in self.KEYS}
+
+    def tearDown(self):
+        s = QSettings()
+        for k, v in self.keep.items():
+            s.remove(PREFIX + k) if v is None else s.setValue(PREFIX + k, v)
+
+    def test_upgrade_from_1x_keeps_choices_and_forgets_the_rest(self):
+        s = QSettings()
+        for k in ("editor", "known_checks"):
+            s.remove(PREFIX + k)
+        s.setValue(PREFIX + "enabled_checks", "b_null,b_overlap,b_tiny,c_new")  # as saved by 1.2
+        s.setValue(PREFIX + "reviewer", "Ahmed")
+        s.setValue(PREFIX + "target_counts", "worked")
+        s.setValue(PREFIX + "nudge_m", 0.5)
+        s.setValue(PREFIX + "stats/2026-01-01", "{}")
+        got = QcSettings.load()
+        self.assertEqual(got.enabled_checks, {"b_null", "b_overlap"})
+        self.assertEqual((got.editor, got.target_counts), ("Ahmed", "buildings"))
+        for name in OBSOLETE + ("stats/2026-01-01",):
+            self.assertFalse(s.contains(PREFIX + name), name)
+        got.save()
+        self.assertEqual(QcSettings.load().editor, "Ahmed")

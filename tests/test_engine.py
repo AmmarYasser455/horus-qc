@@ -1,8 +1,8 @@
 import unittest
 
-from qgis.core import QgsCoordinateReferenceSystem, QgsProject
+from qgis.core import QgsCoordinateReferenceSystem, QgsGeometry, QgsProject
 
-from horus_qc.core.catalog import CHECKS
+from horus_qc.core.catalog import CHECKS, LIVE_CHECKS
 from horus_qc.core.engine import run_job
 from horus_qc.core.jobs import SCOPE_ALL, SCOPE_GRID_SELECTED, ScopeError, build_job, live_check
 from horus_qc.core.settings import QcSettings
@@ -46,10 +46,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(n("b_contained"), ["inner"])
         self.assertEqual(n("b_gap"), ["gap_b"])
         self.assertEqual(n("b_self_intersection"), ["bowtie"])
-        self.assertEqual(n("b_tiny"), ["tiny"])
         self.assertEqual(n("b_multipart"), ["multi"])
-        self.assertEqual(n("b_not_square"), ["wobbly"])
-        self.assertEqual(n("b_spike"), ["spike"])
         self.assertEqual(n("b_on_road"), ["onroad"])
         self.assertEqual(n("b_crosses_grid"), ["edge"])
         self.assertEqual(n("b_outside_grid"), ["onroad"])
@@ -62,7 +59,6 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(n("r_undershoot"), ["undershoot"])
         self.assertEqual(n("r_overshoot"), ["overshoot"])
         self.assertIn("island", n("r_isolated"))
-        self.assertEqual(n("r_short"), ["short"])
         self.assertEqual(n("r_self_intersection"), ["loop"])
         dead = n("r_dead_end")
         self.assertIn("t_junction", dead)  # its far end, not the T-junction end
@@ -107,12 +103,44 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(any(x.check in ("b_overlap", "b_duplicate", "b_contained") for x in errs), [x.check for x in errs])
         self.b.rollBack()
 
+    def test_only_topology_checks(self):
+        self.assertEqual(set(CHECKS) & {"b_tiny", "b_huge", "b_not_square", "b_spike", "b_road_setback",
+                                        "c_new", "c_removed", "r_short"}, set())
+        found = {k for k in self.run_all()}
+        self.assertNotIn("b_tiny", found)  # 'tiny', 'wobbly' and 'spike' are clean topology
+
+    def test_live_check_runs_every_local_check(self):
+        self.assertEqual(LIVE_CHECKS, set(CHECKS) - {"r_isolated"})
+        self.b.startEditing()
+        fid = fid_of(self.b, "edge")
+        errs = live_check(settings(), self.b, self.r, self.g, building_fids={fid})
+        self.assertEqual({x.check for x in errs}, {"b_crosses_grid"})
+        self.r.startEditing()
+        rid = fid_of(self.r, "t_junction")
+        errs = live_check(settings(), self.b, self.r, self.g, road_fids={rid})
+        self.assertEqual([x.check for x in errs], ["r_dead_end"])  # its far end
+        self.b.rollBack()
+        self.r.rollBack()
+
+    def test_live_dead_end_at_the_work_area_border_is_fine(self):
+        rid = fid_of(self.r, "t_junction")
+        cell = QgsGeometry.fromWkt("POLYGON((0 150, 100 150, 100 250, 0 250, 0 150))")  # ends on its border
+        errs = live_check(settings(), None, self.r, self.g, road_fids={rid}, area=[cell])
+        self.assertEqual(errs, [])
+
     def test_ignored_errors_are_marked(self):
         e = self.run_all()
-        key = e["b_tiny"][0].key
+        key = e["b_multipart"][0].key
         job = build_job(settings(), self.b, None, None, SCOPE_ALL, ignored={key})
-        tiny = [x for x in run_job(job) if x.check == "b_tiny"]
-        self.assertEqual(tiny[0].status, "ignored")
+        multi = [x for x in run_job(job) if x.check == "b_multipart"]
+        self.assertEqual(multi[0].status, "ignored")
+
+    def test_ignored_pair_stays_ignored_from_either_side(self):
+        dup = self.run_all()["b_duplicate"][0]
+        self.assertEqual(len(dup.keys), 2)
+        other_side = dup.keys[1]  # how a live check on the other building reports it
+        job = build_job(settings(), self.b, None, None, SCOPE_ALL, ignored={other_side})
+        self.assertEqual([x.status for x in run_job(job) if x.check == "b_duplicate"], ["ignored"])
 
 
 if __name__ == "__main__":

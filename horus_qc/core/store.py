@@ -1,9 +1,9 @@
-"""Private review file: who reviewed what, saved edits and finished grids.
+"""Private edit log: saved edits to buildings and roads, and finished grids.
 
 Lives in the QGIS user profile on this computer. Horus never adds fields to a layer
 and never saves edits by itself, so a shared database is left alone. The file holds no
 geometry, no coordinates and no connection details: layers are stored as a hash
-of where they come from, features by their primary key.
+of where they come from, features by their primary key and grid cells by their label.
 """
 
 import hashlib
@@ -15,18 +15,26 @@ from qgis.core import QgsApplication, QgsDataSourceUri, QgsFeatureRequest, QgsPr
 DATABASE_PROVIDERS = {"postgres", "postgresraster", "mssql", "oracle", "hana", "WFS", "wfs"}
 
 ADDED, CHANGED, DELETED = "added", "changed", "deleted"
+ACTIONS = (ADDED, CHANGED, DELETED)
+BUILDING, ROAD = "building", "road"
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS status (layer TEXT, feat TEXT, status TEXT, reviewer TEXT, time TEXT,
-                                   PRIMARY KEY (layer, feat));
-CREATE TABLE IF NOT EXISTS work (day TEXT, layer TEXT, feat TEXT, kind TEXT, PRIMARY KEY (day, layer, feat, kind));
+CREATE TABLE IF NOT EXISTS edits (time TEXT, day TEXT, editor TEXT, layer TEXT, kind TEXT, layer_name TEXT,
+                                  feat TEXT, action TEXT, grid TEXT);
+CREATE INDEX IF NOT EXISTS edits_day ON edits (day);
 CREATE TABLE IF NOT EXISTS grids (day TEXT, layer TEXT, cell TEXT, PRIMARY KEY (layer, cell));
+"""
+# Horus 1.x kept saved buildings per day in "work"; they become log rows once.
+_UPGRADE = """
+INSERT INTO edits (time, day, editor, layer, kind, layer_name, feat, action, grid)
+SELECT day || ' 00:00:00', day, '', layer, 'building', '', feat, kind, '' FROM work;
+DROP TABLE work;
 """
 
 
 def default_path():
     return os.environ.get("HORUS_QC_STORE") or os.path.join(
-        QgsApplication.qgisSettingsDirPath(), "horus_qc", "review.sqlite")
+        QgsApplication.qgisSettingsDirPath(), "horus_qc", "review.sqlite")  # 1.x name: the log carries over
 
 
 def layer_identity(layer):
@@ -76,7 +84,6 @@ class LocalStore:
     def __init__(self, path=None):
         self.error = ""
         self.persistent = True
-        self._unsaved = {}  # reviews of buildings that aren't saved in the layer yet
         path = path or default_path()
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -90,6 +97,8 @@ class LocalStore:
     def _open(path):
         db = sqlite3.connect(path, timeout=3, isolation_level=None)
         db.executescript(_SCHEMA)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work'").fetchone():
+            db.executescript("BEGIN;" + _UPGRADE + "COMMIT;")
         return db
 
     def close(self):
@@ -101,40 +110,17 @@ class LocalStore:
         except sqlite3.Error:  # busy or lost drive: show nothing rather than interrupt editing
             return []
 
-    # ---------------------------------------------------------- reviews
-    def statuses(self, layer_key):
-        out = dict(self._rows("SELECT feat, status FROM status WHERE layer=?", (layer_key,)))
-        out.update(self._unsaved.get(layer_key, {}))
-        return out
-
-    def set_status(self, layer_key, feats, status, reviewer, time):
-        for feat in feats:
-            if feat.startswith("new:"):
-                self._unsaved.setdefault(layer_key, {})[feat] = status
-            else:
-                self.db.execute("INSERT OR REPLACE INTO status VALUES (?,?,?,?,?)",
-                                (layer_key, feat, status, reviewer, time))
-
-    def clear_status(self, layer_key, feats):
-        for feat in feats:
-            self._unsaved.get(layer_key, {}).pop(feat, None)
-            self.db.execute("DELETE FROM status WHERE layer=? AND feat=?", (layer_key, feat))
-
-    def forget_unsaved(self, layer_key):
-        self._unsaved.pop(layer_key, None)
-
-    def reviewed_on(self, day, layer_key=None):
-        sql = "SELECT layer, feat, status, reviewer, time FROM status WHERE time LIKE ?"
-        args = [day + "%"]
-        if layer_key:
-            sql += " AND layer=?"
-            args.append(layer_key)
-        return self._rows(sql + " ORDER BY time", args)
-
     # ---------------------------------------------------------- saved edits
-    def add_work(self, day, layer_key, kind, feats):
-        self.db.executemany("INSERT OR IGNORE INTO work VALUES (?,?,?,?)",
-                            [(day, layer_key, f, kind) for f in feats])
+    def log_edits(self, rows):
+        """rows: (time, editor, layer key, building|road, layer name, feature key, action, grid label)."""
+        self.db.executemany("INSERT INTO edits VALUES (?,?,?,?,?,?,?,?,?)",
+                            [(t, t[:10], who, layer, kind, name, feat, action, grid)
+                             for t, who, layer, kind, name, feat, action, grid in rows])
+
+    def edits_on(self, day):
+        """The day's log, newest first: (time, editor, kind, layer name, feature key, action, grid)."""
+        return self._rows("SELECT time, editor, kind, layer_name, feat, action, grid FROM edits "
+                          "WHERE day=? ORDER BY time DESC, rowid DESC", (day,))
 
     # ---------------------------------------------------------- grids
     def grid_done(self, layer_key, cell):
@@ -147,19 +133,35 @@ class LocalStore:
 
     # ---------------------------------------------------------- today
     def today(self, day):
-        """Counts of *different* buildings, so doing the same one twice counts once."""
-        reviewed = {(r[0], r[1]): r[2] for r in self.reviewed_on(day)}
-        for layer_key, d in self._unsaved.items():
-            reviewed.update({(layer_key, f): s for f, s in d.items()})
-        kinds = {ADDED: set(), CHANGED: set(), DELETED: set()}
-        for layer_key, feat, kind in self._rows("SELECT layer, feat, kind FROM work WHERE day=?", (day,)):
-            kinds[kind].add((layer_key, feat))
-        kinds[CHANGED] -= kinds[ADDED] | kinds[DELETED]
-        edited = kinds[ADDED] | kinds[CHANGED] | kinds[DELETED]
-        values = list(reviewed.values())
-        return {
-            "approved": values.count("approved"), "flagged": values.count("flagged"), "reviewed": len(values),
-            "added": len(kinds[ADDED]), "changed": len(kinds[CHANGED]), "deleted": len(kinds[DELETED]),
-            "edited": len(edited), "worked": len(edited | set(reviewed)),
-            "grids": len(self._rows("SELECT cell FROM grids WHERE day=?", (day,))),
-        }
+        """Counts of *different* features, so editing the same one twice counts once.
+
+        A feature added and changed the same day is one new feature; one deleted is
+        counted as deleted, whatever was done to it before.
+        """
+        acts = {(k, a): set() for k in (BUILDING, ROAD) for a in ACTIONS}
+        for layer, kind, feat, action in self._rows(
+                "SELECT layer, kind, feat, action FROM edits WHERE day=?", (day,)):
+            if (kind, action) in acts:
+                acts[(kind, action)].add((layer, feat))
+        out = {"grids": len(self._rows("SELECT cell FROM grids WHERE day=?", (day,)))}
+        for kind in (BUILDING, ROAD):
+            deleted = acts[(kind, DELETED)]
+            added = acts[(kind, ADDED)] - deleted
+            changed = acts[(kind, CHANGED)] - added - deleted
+            out[kind] = {ADDED: len(added), CHANGED: len(changed), DELETED: len(deleted),
+                         "edited": len(added | changed | deleted)}
+        return out
+
+    def edited_in_grid(self, grid, since=""):
+        """Different buildings edited in grid cell ``grid`` since ``since`` ('YYYY-MM-DD HH:MM:SS', '' = ever)."""
+        rows = self._rows("SELECT COUNT(DISTINCT layer || '|' || feat) FROM edits WHERE kind=? AND grid=? AND time>=?",
+                          (BUILDING, grid, since))
+        return rows[0][0] if rows else 0
+
+    def by_grid(self, day):
+        """{grid label: {building: n, road: n}} of different features edited that day."""
+        seen = {}
+        for kind, layer, feat, grid in self._rows(
+                "SELECT DISTINCT kind, layer, feat, grid FROM edits WHERE day=?", (day,)):
+            seen.setdefault(grid or "", {BUILDING: set(), ROAD: set()}).setdefault(kind, set()).add((layer, feat))
+        return {g: {k: len(v) for k, v in kinds.items()} for g, kinds in seen.items()}
