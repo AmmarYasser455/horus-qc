@@ -1,6 +1,7 @@
 """Private edit log: saved edits to buildings and roads, and finished grids.
 
-Lives in the QGIS user profile on this computer. Horus never adds fields to a layer
+Lives in the QGIS user profile on this computer. Counts run from the moment you last
+pressed *Start new count* (a time, not a day), so night work isn't cut at midnight. Horus never adds fields to a layer
 and never saves edits by itself, so a shared database is left alone. The file holds no
 geometry, no coordinates and no connection details: layers are stored as a hash
 of where they come from, features by their primary key and grid cells by their label.
@@ -22,8 +23,11 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS edits (time TEXT, day TEXT, editor TEXT, layer TEXT, kind TEXT, layer_name TEXT,
                                   feat TEXT, action TEXT, grid TEXT);
 CREATE INDEX IF NOT EXISTS edits_day ON edits (day);
+CREATE INDEX IF NOT EXISTS edits_time ON edits (time);
 CREATE TABLE IF NOT EXISTS grids (day TEXT, layer TEXT, cell TEXT, PRIMARY KEY (layer, cell));
 """
+# grids.day holds when a grid was marked done ('YYYY-MM-DD HH:MM:SS'); up to 2.0 it held the date only
+_GRID_TIMES = "UPDATE grids SET day = day || ' 00:00:00' WHERE length(day) = 10;"
 # Horus 1.x kept saved buildings per day in "work"; they become log rows once.
 _UPGRADE = """
 INSERT INTO edits (time, day, editor, layer, kind, layer_name, feat, action, grid)
@@ -99,6 +103,7 @@ class LocalStore:
         db.executescript(_SCHEMA)
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work'").fetchone():
             db.executescript("BEGIN;" + _UPGRADE + "COMMIT;")
+        db.execute(_GRID_TIMES)
         return db
 
     def close(self):
@@ -117,33 +122,36 @@ class LocalStore:
                             [(t, t[:10], who, layer, kind, name, feat, action, grid)
                              for t, who, layer, kind, name, feat, action, grid in rows])
 
-    def edits_on(self, day):
-        """The day's log, newest first: (time, editor, kind, layer name, feature key, action, grid)."""
+    def edits_since(self, since):
+        """The log since ``since`` ('YYYY-MM-DD HH:MM:SS'), newest first:
+        (time, editor, kind, layer name, feature key, action, grid)."""
         return self._rows("SELECT time, editor, kind, layer_name, feat, action, grid FROM edits "
-                          "WHERE day=? ORDER BY time DESC, rowid DESC", (day,))
+                          "WHERE time>=? ORDER BY time DESC, rowid DESC", (since,))
 
     # ---------------------------------------------------------- grids
     def grid_done(self, layer_key, cell):
         return bool(self._rows("SELECT 1 FROM grids WHERE layer=? AND cell=?", (layer_key, cell)))
 
-    def set_grid_done(self, day, layer_key, cell, done=True):
+    def set_grid_done(self, when, layer_key, cell, done=True):
+        """``when``: 'YYYY-MM-DD HH:MM:SS', so it counts in the count running at that moment."""
         self.db.execute("DELETE FROM grids WHERE layer=? AND cell=?", (layer_key, cell))
         if done:
-            self.db.execute("INSERT INTO grids VALUES (?,?,?)", (day, layer_key, cell))
+            self.db.execute("INSERT INTO grids VALUES (?,?,?)", (when, layer_key, cell))
 
-    # ---------------------------------------------------------- today
-    def today(self, day):
-        """Counts of *different* features, so editing the same one twice counts once.
+    # ---------------------------------------------------------- the running count
+    def counts(self, since):
+        """Counts since ``since`` ('YYYY-MM-DD HH:MM:SS') of *different* features, so editing the
+        same one twice counts once.
 
         A feature added and changed the same day is one new feature; one deleted is
         counted as deleted, whatever was done to it before.
         """
         acts = {(k, a): set() for k in (BUILDING, ROAD) for a in ACTIONS}
         for layer, kind, feat, action in self._rows(
-                "SELECT layer, kind, feat, action FROM edits WHERE day=?", (day,)):
+                "SELECT layer, kind, feat, action FROM edits WHERE time>=?", (since,)):
             if (kind, action) in acts:
                 acts[(kind, action)].add((layer, feat))
-        out = {"grids": len(self._rows("SELECT cell FROM grids WHERE day=?", (day,)))}
+        out = {"grids": len(self._rows("SELECT cell FROM grids WHERE day>=?", (since,)))}
         for kind in (BUILDING, ROAD):
             deleted = acts[(kind, DELETED)]
             added = acts[(kind, ADDED)] - deleted
@@ -158,10 +166,10 @@ class LocalStore:
                           (BUILDING, grid, since))
         return rows[0][0] if rows else 0
 
-    def by_grid(self, day):
-        """{grid label: {building: n, road: n}} of different features edited that day."""
+    def by_grid(self, since):
+        """{grid label: {building: n, road: n}} of different features edited since ``since``."""
         seen = {}
         for kind, layer, feat, grid in self._rows(
-                "SELECT DISTINCT kind, layer, feat, grid FROM edits WHERE day=?", (day,)):
+                "SELECT DISTINCT kind, layer, feat, grid FROM edits WHERE time>=?", (since,)):
             seen.setdefault(grid or "", {BUILDING: set(), ROAD: set()}).setdefault(kind, set()).add((layer, feat))
         return {g: {k: len(v) for k, v in kinds.items()} for g, kinds in seen.items()}

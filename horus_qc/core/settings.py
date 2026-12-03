@@ -1,5 +1,6 @@
 """User-tunable thresholds, persisted in QSettings under ``horus_qc/``."""
 
+import datetime
 import getpass
 from dataclasses import dataclass, field, fields
 
@@ -13,6 +14,42 @@ TARGETS = [("buildings", "edited buildings"), ("all", "edited buildings and road
 OBSOLETE = ("min_area_m2", "max_area_m2", "square_min_dev_deg", "square_max_dev_deg", "spike_angle_deg",
             "road_setback_m", "min_road_length_m", "nudge_m", "nudge_big_m", "auto_zoom", "zoom_scale",
             "serpentine_band_m", "block_gap_m", "block_ratio", "ref_tolerance_m", "reviewer")
+
+
+COUNT_SINCE = PREFIX + "count_since"
+SHOW_MARKS = PREFIX + "show_marks"
+TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def count_since():
+    """When the running edit count started ('YYYY-MM-DD HH:MM:SS').
+
+    It only moves when you press *Start new count*, never at midnight. The first time
+    (or after an update from 2.0, which counted per day) it starts at today's midnight,
+    so what you saved today keeps counting.
+    """
+    s = QSettings()
+    raw = str(s.value(COUNT_SINCE, "") or "")
+    try:
+        datetime.datetime.strptime(raw, TIME_FORMAT)
+        return raw
+    except ValueError:
+        return start_new_count(datetime.datetime.combine(datetime.date.today(), datetime.time()))
+
+
+def start_new_count(when=None):
+    """Start counting from 0 at ``when`` (default: now). Returns the saved start."""
+    text = (when or datetime.datetime.now()).strftime(TIME_FORMAT)
+    QSettings().setValue(COUNT_SINCE, text)
+    return text
+
+
+def marks_shown():
+    return str(QSettings().value(SHOW_MARKS, "true")).lower() in ("1", "true", "yes")
+
+
+def set_marks_shown(on):
+    QSettings().setValue(SHOW_MARKS, bool(on))
 
 
 def _default_editor():

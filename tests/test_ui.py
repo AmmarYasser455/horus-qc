@@ -1,5 +1,6 @@
 """Smoke-test the real plugin UI headless: panel, background check, list, live checks, edit log, settings."""
 
+import datetime
 import os
 import tempfile
 import time
@@ -88,7 +89,9 @@ class UiTest(unittest.TestCase):
         # one group per problem type, children = problems
         self.assertEqual(d.tree.topLevelItemCount(), len({e.check for e in errors if e.status == "open"}))
         self.assertEqual(len(d.order), sum(1 for e in errors if e.status == "open"))
-        self.assertEqual(d.error_layer.layer().featureCount(), sum(1 for e in errors if not e.geometry.isNull()))
+        self.assertEqual(d.marks.count, sum(1 for e in errors if not e.geometry.isNull()))
+        self.assertEqual(QgsProject.instance().mapLayersByName("Horus QC errors"), [])  # dots only, no layer
+        self.assertIsNone(QgsProject.instance().layerTreeRoot().findGroup("Horus QC"))
         # first problem is selected, with guidance and no fix wording
         i0, e0 = d.selected_error()
         self.assertEqual(i0, d.order[0])
@@ -99,8 +102,10 @@ class UiTest(unittest.TestCase):
         d.step_error(-1)
         # ignore removes it from the list and remembers it
         n = len(d.order)
+        marked = d.marks.count
         d.ignore_selected()
         self.assertEqual(len(d.order), n - 1)
+        self.assertEqual(d.marks.count, marked - 1)
         self.assertIn(e0.key, d.ignored_keys())
         errors = self.run_checks()
         self.assertNotIn(e0.key, [errors[i].key for i in d.order])
@@ -249,7 +254,7 @@ class UiTest(unittest.TestCase):
             self.b.changeGeometry(fid, g)
         self.assertTrue(self.b.commitChanges())
         self.assertEqual([r[:4] for r in table()], [["7", "640", "2", "638"]])
-        newest = self.dock.store.edits_on(datetime.date.today().isoformat())[:2]  # this test's two saved edits
+        newest = self.dock.store.edits_since(datetime.date.today().isoformat())[:2]  # this test's two saved edits
         self.assertEqual([r[6] for r in newest], ["7", "7"])  # logged with the grid's ID
         # the daily table changes: Horus follows it by itself
         grids.startEditing()
@@ -322,6 +327,80 @@ class UiTest(unittest.TestCase):
         self.assertEqual(self.dock.settings.target_counts, "buildings")
         first.setCheckState(0, Qt.CheckState.Checked)
         dlg.close()
+
+    def test_hide_and_show_the_problem_marks(self):
+        d = self.dock
+        self.set_area(SCOPE_ALL)
+        self.run_checks()
+        bands = lambda: d.marks._items  # noqa: E731
+        self.assertTrue(bands() and all(b.isVisible() for b in bands()))
+        self.assertEqual(d.btn_marks.text(), "Hide marks")
+        try:
+            d.btn_marks.click()
+            self.assertFalse(d.marks.visible)
+            self.assertTrue(all(not b.isVisible() for b in bands()))
+            self.assertEqual(d.hl.error_bands, [])  # the selected problem's highlight goes too
+            self.assertEqual(d.btn_marks.text(), "Show marks")
+            self.run_checks()  # a new check keeps them hidden
+            self.assertTrue(bands() and all(not b.isVisible() for b in bands()))
+            # remembered when QGIS opens the panel again
+            self.plugin.unload()
+            self.plugin.initGui()
+            self.plugin.toggle_panel(True)
+            d = self.dock = self.plugin.dock
+            self.assertFalse(d.marks.visible)
+            self.assertTrue(d.btn_marks.isChecked())
+            self.plugin.act_marks.trigger()  # the menu action, which can get a shortcut
+            self.assertTrue(d.marks.visible)
+            self.assertFalse(d.btn_marks.isChecked())
+            self.assertEqual(d.btn_marks.text(), "Hide marks")
+        finally:
+            self.dock.set_marks_visible(True)
+
+    def test_the_count_only_restarts_when_asked(self):
+        d = self.dock
+        from horus_qc.core.settings import COUNT_SINCE, start_new_count
+        from qgis.PyQt.QtCore import QSettings
+
+        keep = QSettings().value(COUNT_SINCE)
+        try:
+            start_new_count(datetime.datetime.now() - datetime.timedelta(hours=30))  # started yesterday
+            d.refresh()
+            self.assertTrue(d.grp_count.title().startswith("Since "))
+            self.b.startEditing()
+            self.moved("clean", 1)
+            self.assertTrue(self.b.commitChanges())
+            self.assertGreaterEqual(d.pb_today.value(), 1)
+            self.g.selectAll()
+            d.toggle_grid_done()
+            self.assertIn("Grids done: 1", d.lbl_grids.text())
+            time.sleep(1.1)  # the log keeps whole seconds: an edit saved in the very second of the reset still counts
+            self.assertTrue(d.start_new_count(confirm=False))
+            self.assertEqual(d.pb_today.value(), 0)
+            self.assertEqual(d.log.topLevelItemCount(), 0)
+            self.assertIn("Grids done: 0", d.lbl_grids.text())
+            self.assertRegex(d.grp_count.title(), r"^Since \d+ \w{3} \d\d:\d\d$")
+            self.b.startEditing()
+            self.moved("clean", 1)
+            self.assertTrue(self.b.commitChanges())
+            self.assertEqual(d.pb_today.value(), 1)
+        finally:
+            self.g.removeSelection()
+            QSettings().setValue(COUNT_SINCE, keep) if keep else QSettings().remove(COUNT_SINCE)
+
+    def test_layer_left_by_horus_2_0_is_removed(self):
+        from qgis.core import QgsVectorLayer
+
+        project = QgsProject.instance()
+        old = QgsVectorLayer("Point?crs=EPSG:32636", "Horus QC errors", "memory")
+        project.addMapLayer(old, False)
+        group = project.layerTreeRoot().insertGroup(0, "Horus QC")
+        group.addLayer(old)
+        mine = QgsVectorLayer("Point?crs=EPSG:32636", "Horus QC errors", "ogr")  # same name, not Horus's: kept
+        project.addMapLayer(mine)
+        self.dock._on_read_project()
+        self.assertEqual([lyr.providerType() for lyr in project.mapLayersByName("Horus QC errors")], ["ogr"])
+        self.assertIsNone(project.layerTreeRoot().findGroup("Horus QC"))
 
     def test_live_switch_is_remembered(self):
         self.dock.chk_live.setChecked(True)
