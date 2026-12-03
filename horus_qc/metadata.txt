@@ -4,7 +4,7 @@ qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Live topology checks for building & road digitising, an edit log with a daily target, and Google Earth Pro following your map.
-version=2.0.0
+version=2.1.0
 author=Ammar Yasser
 email=ammaryasr522@gmail.com
 about=Horus QC helps teams that digitise buildings and roads from satellite imagery, grid by grid.
@@ -24,7 +24,8 @@ tags=quality control,qa,qc,buildings,roads,topology,overlap,digitizing,validatio
 experimental=False
 deprecated=False
 hasProcessingProvider=no
-changelog=2.0.0 Horus now does three things: topology checks, an edit log and Google Earth. New: Live checks (Check tab) - the problem list follows your edits, no need to press Check. New: Edit log tab - every saved building and road edit with its time and grid, your daily target, finished grids and a CSV report. New: Imagery - Esri World Imagery and the tile connections saved in your QGIS (Google, Bing...), one click to switch. Your grids shows each grid handed out to you with its buildings, buildings edited and left, and the time left before it expires. Removed: Review mode (roof-to-base moves with 1-9, approve and flag keys, group moves) and the shape checks that are not topology (building too small or too large, corners almost square, spikes, very short road, building close to road, possible new or demolished buildings). Your settings, ignored problems, finished grids and today's saved-edit counts are kept.
+changelog=2.1.0 The edit count no longer resets at midnight: it runs until you press Start new count. Problems are dots drawn on the map, with no layer added, and a Hide marks button.
+    2.0.0 Horus now does three things: topology checks, an edit log and Google Earth. New: Live checks (Check tab) - the problem list follows your edits, no need to press Check. New: Edit log tab - every saved building and road edit with its time and grid, your daily target, finished grids and a CSV report. New: Imagery - Esri World Imagery and the tile connections saved in your QGIS (Google, Bing...), one click to switch. Your grids shows each grid handed out to you with its buildings, buildings edited and left, and the time left before it expires. Removed: Review mode (roof-to-base moves with 1-9, approve and flag keys, group moves) and the shape checks that are not topology (building too small or too large, corners almost square, spikes, very short road, building close to road, possible new or demolished buildings). Your settings, ignored problems, finished grids and today's saved-edit counts are kept.
     1.2.1 Safer error handling, as asked by the plugins.qgis.org security scan. No change in how Horus works.
     1.2.0 Home-row review keys (A S D F G H J K L) that win over QGIS shortcuts during review; group moves (G); counts of saved edits and finished grids; possible new and demolished buildings from a reference layer; Google Earth Pro follows the map (J, experimental). Review marks are kept in a private file on your computer: Horus no longer adds fields to layers. Faster on large layers.
     1.1.0 Simpler panel: two tabs (1 Check, 2 Review) with one big button each, problems grouped by type, and all options in a Settings window. Removed the automatic Fix buttons.

@@ -46,7 +46,12 @@ class HorusQcPlugin:
         self.act_live = QAction("Horus QC: Live checks on/off", self.iface.mainWindow())
         self.act_live.triggered.connect(lambda *_: self.ensure_dock().chk_live.toggle())
 
-        for act, shortcut in ((self.act_panel, "Ctrl+Alt+H"), (self.act_run, ""), (self.act_live, ""), (self.act_imagery, ""),
+        self.act_marks = QAction("Horus QC: Show/hide problem marks", self.iface.mainWindow())
+        self.act_marks.setToolTip("Hide or show the problem dots on the map")
+        self.act_marks.triggered.connect(lambda *_: self.ensure_dock().set_marks_visible(not self.dock.marks.visible))
+
+        for act, shortcut in ((self.act_panel, "Ctrl+Alt+H"), (self.act_run, ""), (self.act_live, ""), (self.act_marks, ""),
+                              (self.act_imagery, ""),
                               (self.act_earth, ""), (self.act_reopen, "")):
             if not act.icon().isNull():
                 self.toolbar.addAction(act)

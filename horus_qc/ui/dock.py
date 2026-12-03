@@ -18,6 +18,7 @@ from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -47,13 +48,13 @@ from ..core.catalog import CHECKS, CRITICAL, HIGH, LIVE_CHECKS, LOW, MEDIUM, SEV
 from ..core.engine import Cancelled, run_job
 from ..core.grids import count_buildings, detect_fields, my_cells, time_left_text
 from ..core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED, SCOPE_SELECTED, ScopeError, build_job
-from ..core.settings import QcSettings
+from ..core.settings import QcSettings, count_since, marks_shown, set_marks_shown, start_new_count
 from ..core.store import ADDED, BUILDING, CHANGED, DELETED, ROAD, LocalStore, keys_for, layer_identity
-from ..core.worklog import WorkTracker, today_text
+from ..core.worklog import WorkTracker, now_text
 from .earth import EarthSync
 from .imagery import ESRI, Imagery, sources
 from .live import LiveChecker
-from .markers import ErrorLayer, Highlighter, zoom_to
+from .markers import ErrorMarks, Highlighter, problems_layer, remove_old_error_layer, zoom_to
 
 PROJECT_SCOPE = "horus_qc"
 IGNORED_KEY = "ignored"
@@ -129,7 +130,8 @@ class HorusDock(QDockWidget):
         self._clock.setInterval(60000)  # time left, and grids whose date passed
         self._clock.timeout.connect(self.refresh_grids)
         self._clock.start()
-        self.error_layer = ErrorLayer()
+        self.marks = ErrorMarks(self.canvas)
+        self.marks.set_visible(marks_shown())
         self.hl = Highlighter(self.canvas)
         self.earth = EarthSync(self.canvas)
         self.imagery = Imagery()
@@ -180,6 +182,7 @@ class HorusDock(QDockWidget):
         QgsProject.instance().readProject.connect(self._on_read_project)
         QgsProject.instance().layersRemoved.connect(self._layers_removed)
 
+        remove_old_error_layer()
         self._autodetect_layers()
         self._layers_changed()
         self._on_imagery(self.imagery.current())
@@ -325,10 +328,21 @@ class HorusDock(QDockWidget):
         self.guide.setHtml("<p style='color:gray'>Click a problem to zoom to it and see what to do.</p>")
         lay.addWidget(self.guide)
 
+        bottom = QHBoxLayout()
+        self.btn_marks = QPushButton()
+        self.btn_marks.setCheckable(True)
+        self.btn_marks.setToolTip("Hide or show the problem dots on the map, to see the imagery underneath. "
+                                  "The list keeps working: click a problem to see it.")
+        self.btn_marks.setChecked(not self.marks.visible)
+        self._label_marks_button()
+        self.btn_marks.toggled.connect(lambda hidden: self.set_marks_visible(not hidden))
         self.btn_export = QPushButton("Export the list…")
         self.btn_export.setFlat(True)
         self.btn_export.clicked.connect(self.export_errors)
-        lay.addWidget(self.btn_export, 0, Qt.AlignmentFlag.AlignRight)
+        bottom.addWidget(self.btn_marks)
+        bottom.addStretch(1)
+        bottom.addWidget(self.btn_export)
+        lay.addLayout(bottom)
         self._update_summary()
         self._update_buttons()
         return w
@@ -371,6 +385,26 @@ class HorusDock(QDockWidget):
     def _grid_selection_changed(self, *_):
         self.refresh()
 
+    # ---------------------------------------------------------------- marks
+    def set_marks_visible(self, on):
+        """Show or hide the problem dots and the highlight of the selected problem."""
+        on = bool(on)
+        self.marks.set_visible(on)
+        set_marks_shown(on)
+        if self.btn_marks.isChecked() == on:  # from the menu action: keep the button in step
+            self.btn_marks.blockSignals(True)
+            self.btn_marks.setChecked(not on)
+            self.btn_marks.blockSignals(False)
+        self._label_marks_button()
+        _i, err = self.selected_error()
+        if not on:
+            self.hl.clear()
+        elif err is not None:
+            self.hl.show_error(err)
+
+    def _label_marks_button(self):
+        self.btn_marks.setText("Show marks" if self.btn_marks.isChecked() else "Hide marks")
+
     # ---------------------------------------------------------------- live
     def set_live(self, on):
         self.settings.live_check = bool(on)
@@ -405,8 +439,9 @@ class HorusDock(QDockWidget):
 
     def _announce(self, new):
         layers = {lyr.id(): lyr for lyr in (self.buildings(), self.roads()) if lyr is not None}
-        self.hl.flash([(e.geometry, layers[e.layer_id].crs()) for e in new
-                       if e.layer_id in layers and e.geometry is not None and not e.geometry.isNull()])
+        if self.marks.visible:
+            self.hl.flash([(e.geometry, layers[e.layer_id].crs()) for e in new
+                           if e.layer_id in layers and e.geometry is not None and not e.geometry.isNull()])
         lines = ["%s (#%s)" % (CHECKS[e.check].title, e.fid) for e in new[:3]]
         more = " (+%d more)" % (len(new) - 3) if len(new) > 3 else ""
         self.push("New problem: " + " · ".join(lines) + more, 1, 6)
@@ -461,7 +496,7 @@ class HorusDock(QDockWidget):
         _i, current = self.selected_error()
         current_keys = set(current.keys) if current is not None else set()
         self.errors = errors
-        self.error_layer.rebuild(errors, self.canvas.mapSettings().destinationCrs())
+        self.marks.rebuild(errors)
         self.tree.blockSignals(True)
         self.tree.clear()
         self.order, self.items, self.groups = [], {}, {}
@@ -491,7 +526,8 @@ class HorusDock(QDockWidget):
         keep = next((i for i in self.order if current_keys & set(errors[i].keys)), None)
         if keep is not None:
             self._select(keep)  # signals are blocked: the map stays where you are editing
-            self.hl.show_error(errors[keep])
+            if self.marks.visible:
+                self.hl.show_error(errors[keep])
             self._show_guidance(errors[keep])
         self.tree.blockSignals(False)
         self._update_summary()
@@ -599,7 +635,7 @@ class HorusDock(QDockWidget):
         keys.add(err.key)
         self._save_ignored(keys)
         err.status = "ignored"
-        self.error_layer.remove(i)
+        self.marks.remove(i)
         pos = self.order.index(i)
         self.order.remove(i)
         it = self.items.pop(i)
@@ -647,9 +683,9 @@ class HorusDock(QDockWidget):
                             "" if pt is None else round(pt.x(), 8), "" if pt is None else round(pt.y(), 8)])
 
     def _export_gpkg(self, path):
-        lyr = self.error_layer.layer()
-        if lyr is None:
-            raise RuntimeError("No problem layer to export.")
+        lyr = problems_layer(self.errors, self.canvas.mapSettings().destinationCrs())
+        if lyr.featureCount() == 0:
+            raise RuntimeError("No open problem with a place on the map to export.")
         opts = QgsVectorFileWriter.SaveVectorOptions()
         opts.driverName = "GPKG"
         opts.layerName = "horus_qc_problems"
@@ -662,7 +698,7 @@ class HorusDock(QDockWidget):
         w = QWidget()
         lay = QVBoxLayout(w)
 
-        day = QGroupBox("Today")
+        day = self.grp_count = QGroupBox()
         dl = QVBoxLayout(day)
         self.pb_today = QProgressBar()
         self.lbl_stats = QLabel()
@@ -678,9 +714,15 @@ class HorusDock(QDockWidget):
         gr.addWidget(self.lbl_grids, 1)
         gr.addWidget(self.btn_grid)
         dl.addLayout(gr)
+        self.btn_new_count = QPushButton("Start new count")
+        self.btn_new_count.setToolTip("Start counting your edits and finished grids from 0 again. The count never "
+                                      "resets by itself, not even at midnight. Saved edits stay in the log file.")
+        self.btn_new_count.clicked.connect(lambda *_: self.start_new_count())
+        dl.addWidget(self.btn_new_count, 0, Qt.AlignmentFlag.AlignRight)
         lay.addWidget(day)
 
-        lay.addWidget(QLabel("<b>Saved edits today</b>"))
+        self.lbl_log_title = QLabel()
+        lay.addWidget(self.lbl_log_title)
         self.log = QTreeWidget()
         self.log.setHeaderLabels(["Time", "Feature", "Edit", "Grid"])
         self.log.setRootIsDecorated(False)
@@ -709,7 +751,7 @@ class HorusDock(QDockWidget):
         note.setStyleSheet("color: gray;")
         lay.addWidget(note)
 
-        b_rep = QPushButton("Export today's report…")
+        b_rep = QPushButton("Export the report…")
         b_rep.setFlat(True)
         b_rep.clicked.connect(self.export_report)
         lay.addWidget(b_rep, 0, Qt.AlignmentFlag.AlignRight)
@@ -782,7 +824,7 @@ class HorusDock(QDockWidget):
         done = not all(self.store.grid_done(layer_key, k) for k in keys.values())
         try:
             for k in keys.values():
-                self.store.set_grid_done(today_text(), layer_key, k, done)
+                self.store.set_grid_done(now_text(), layer_key, k, done)
         except Exception as e:
             self.push("Couldn't save it on this computer: %s" % e, 1)
             return
@@ -793,8 +835,11 @@ class HorusDock(QDockWidget):
     def refresh(self, *_):
         """Update every label from the current state."""
         self.lbl_area.setText(self._area_text())
-        day = today_text()
-        counts = self.store.today(day)
+        since = count_since()
+        when = _since_text(since)
+        self.grp_count.setTitle("Since %s" % when)
+        self.lbl_log_title.setText("<b>Saved edits since %s</b>" % html.escape(when))
+        counts = self.store.counts(since)
         b, r = counts[BUILDING], counts[ROAD]
         target = max(1, self.settings.daily_target)
         both = self.settings.target_counts == "all"
@@ -807,12 +852,26 @@ class HorusDock(QDockWidget):
         self.lbl_grids.setText("Grids done: %d%s" % (
             counts["grids"], " / %d" % self.settings.grid_target if self.settings.grid_target else ""))
         self.btn_grid.setEnabled(self.grid() is not None)
-        self._fill_log(day)
+        self._fill_log(since)
         self.refresh_grids()
 
-    def _fill_log(self, day):
+    def start_new_count(self, confirm=True):
+        """Count from 0 from now on. Only this resets the count: never midnight."""
+        if confirm:
+            answer = QMessageBox.question(
+                self, "Start new count",
+                "Start counting your edits from 0 now?\n\nThe count since %s ends here. Your saved edits stay in "
+                "the log on this computer." % _since_text(count_since()))
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        start_new_count()
+        self.refresh()
+        self.push("New count started: your edits count from 0.", 3)
+        return True
+
+    def _fill_log(self, since):
         self.log.clear()
-        for when, _who, kind, layer_name, feat, action, grid in self.store.edits_on(day):
+        for when, _who, kind, layer_name, feat, action, grid in self.store.edits_since(since):
             it = QTreeWidgetItem([when[11:16], "%s %s" % (KIND_LABELS.get(kind, kind), _feature_label(feat)),
                                   ACTION_LABELS.get(action, action), grid])
             it.setData(0, Qt.ItemDataRole.UserRole, (kind, feat))
@@ -873,7 +932,7 @@ class HorusDock(QDockWidget):
         self.grids.clear()
         grey = QBrush(QColor("gray"))
         for cell, _geom in self.cells:
-            since = cell.start.strftime("%Y-%m-%d %H:%M:%S") if cell.start is not None else today_text()
+            since = cell.start.strftime("%Y-%m-%d %H:%M:%S") if cell.start is not None else count_since()
             cell.edited = self.store.edited_in_grid(cell.label, since)
             left = cell.left(now)
             it = QTreeWidgetItem([cell.label, str(cell.buildings), str(cell.edited),
@@ -926,33 +985,34 @@ class HorusDock(QDockWidget):
         layer.selectByIds([f.id()])
 
     def export_report(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export today's report",
-                                              "horus_edits_%s.csv" % today_text(), "CSV (*.csv)")
+        name = "horus_edits_%s.csv" % datetime.date.today().isoformat()
+        path, _ = QFileDialog.getSaveFileName(self, "Export the report", name, "CSV (*.csv)")
         if path:
             self.write_report(path)
 
     def write_report(self, path):
-        """Today's saved edits, and the day's totals per grid cell, from the private file on this computer."""
-        day = today_text()
-        rows = self.store.edits_on(day)
+        """Saved edits since the count started, and their totals per grid cell, from the private file on this computer."""
+        since = count_since()
+        rows = self.store.edits_since(since)
         with open(path, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
             w.writerow(["time", "editor", "kind", "layer", "feature", "edit", "grid"])
             for when, who, kind, layer_name, feat, action, grid in reversed(rows):
                 w.writerow([when, who, kind, layer_name, _feature_label(feat), action, grid])
-        counts = self.store.today(day)
+        counts = self.store.counts(since)
         with open(os.path.splitext(path)[0] + "_summary.csv", "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
-            w.writerow(["date", "editor", "grid", "buildings edited", "roads edited", "buildings in grid"])
+            w.writerow(["since", "editor", "grid", "buildings edited", "roads edited", "buildings in grid"])
             inside = {cell.label: cell.buildings for cell, _g in self.cells}
-            for grid, n in sorted(self.store.by_grid(day).items()):
-                w.writerow([day, self.settings.editor, grid or "outside the grid", n.get(BUILDING, 0), n.get(ROAD, 0),
-                            inside.get(grid, "")])
-            w.writerow([day, self.settings.editor, "TOTAL", counts[BUILDING]["edited"], counts[ROAD]["edited"], ""])
-        self.push("Report saved: %d saved edits today (%s)" % (len(rows), path), 3)
+            for grid, n in sorted(self.store.by_grid(since).items()):
+                w.writerow([since, self.settings.editor, grid or "outside the grid", n.get(BUILDING, 0),
+                            n.get(ROAD, 0), inside.get(grid, "")])
+            w.writerow([since, self.settings.editor, "TOTAL", counts[BUILDING]["edited"], counts[ROAD]["edited"], ""])
+        self.push("Report saved: %d saved edits since %s (%s)" % (len(rows), _since_text(since), path), 3)
 
     # ================================================================ lifecycle
     def _on_read_project(self, *_):
+        remove_old_error_layer()
         self._autodetect_layers()
         self._on_imagery(self.imagery.current())
         self.refresh()
@@ -960,7 +1020,7 @@ class HorusDock(QDockWidget):
     def _on_project_cleared(self):
         self.errors, self.order, self.items, self.groups = [], [], {}, {}
         self.area_checked = False
-        self.error_layer.layer_id = None
+        self.marks.clear()
         self.hl.clear()
         self.tree.clear()
         self._update_summary()
@@ -987,7 +1047,7 @@ class HorusDock(QDockWidget):
             except (TypeError, RuntimeError):
                 pass
         self.hl.clear()
-        self.error_layer.clear()
+        self.marks.cleanup()
         self.store.close()
         project = QgsProject.instance()
         for sig, slot in ((project.cleared, self._on_project_cleared), (project.readProject, self._on_read_project),
@@ -996,6 +1056,16 @@ class HorusDock(QDockWidget):
                 sig.disconnect(slot)
             except (TypeError, RuntimeError):
                 pass
+
+
+def _since_text(since):
+    """'2026-12-04 08:12:00' -> '4 Dec 08:12' (no time when it is midnight)."""
+    try:
+        d = datetime.datetime.strptime(since, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return since
+    day = "%d %s" % (d.day, "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()[d.month - 1])
+    return day if d.time() == datetime.time() else "%s %s" % (day, d.strftime("%H:%M"))
 
 
 def _feature_label(feat):

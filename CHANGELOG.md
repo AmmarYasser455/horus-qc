@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0 (2026-12-04)
+
+### Changed
+- **The edit count no longer resets at midnight.** It runs from the moment you press **Start new count** (Edit log tab), so work that goes past midnight stays in one count. The box shows when the count started ("Since 4 Dec 20:00"); the list of saved edits, *Grids done* and the exported report follow the same start. Your saved edits are never deleted: the log keeps them.
+- **Problem marks are drawn on the map**, like Topology Checker Pro: the same dots coloured by severity, but no *Horus QC errors* layer in the Layers panel or in your project. The layer left by 2.0 is removed when a project opens.
+
+### Added
+- **Hide marks / Show marks** button on the Check tab, to see the imagery under the dots. The list keeps working while they are hidden, and Horus remembers your choice. Also in Vector › Horus QC › *Show/hide problem marks*, where you can give it a shortcut.
+
+### Kept when you update
+- What you saved today keeps counting: the first count starts at today's midnight. Grids marked done keep counting too.
+
 ## 2.0.0 (2026-11-30)
 
 Horus now does three things: topology checks, an edit log and Google Earth.

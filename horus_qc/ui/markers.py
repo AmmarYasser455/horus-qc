@@ -1,108 +1,155 @@
-"""Map display: a styled error-marker layer, highlight rubber bands and zoom helpers."""
+"""Map display: problem dots drawn on the canvas (no layer), highlight rubber bands and zoom helpers."""
 
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QColor
 from qgis.core import (
-    QgsCategorizedSymbolRenderer,
     QgsCoordinateTransform,
     QgsCsException,
     QgsFeature,
     QgsGeometry,
-    QgsMarkerSymbol,
     QgsProject,
     QgsRectangle,
-    QgsRendererCategory,
     QgsVectorLayer,
 )
-from qgis.gui import QgsRubberBand
+from qgis.gui import QgsRubberBand, QgsVertexMarker
 
 from ..compat import GEOM_LINE, GEOM_POINT, GEOM_POLYGON, rubber_icon
 from ..core.catalog import CHECKS, SEVERITY_COLORS
 from ..core.geomutils import metres_to_units, safe_point
 
-GROUP_NAME = "Horus QC"
-LAYER_NAME = "Horus QC errors"
+# the layer Horus 2.0 and earlier added to the project; removed on sight
+OLD_GROUP_NAME = "Horus QC"
+OLD_LAYER_NAME = "Horus QC errors"
 
 
 def _tx(src, dst):
     return QgsCoordinateTransform(src, dst, QgsProject.instance())
 
 
-class ErrorLayer:
-    """A temporary point layer with one marker per open error, coloured by severity."""
+_CIRCLE = getattr(getattr(QgsVertexMarker, "IconType", QgsVertexMarker), "ICON_CIRCLE")
 
-    def __init__(self):
-        self.layer_id = None
-        self._fids = {}  # error index -> feature id
 
-    def layer(self):
-        return QgsProject.instance().mapLayer(self.layer_id) if self.layer_id else None
+def _error_points(errors, crs):
+    """[(error index, severity, point in ``crs``)] of the open problems that have a place on the map."""
+    out, cache = [], {}
+    for i, err in enumerate(errors):
+        if err.status != "open" or err.geometry is None or err.geometry.isNull():
+            continue
+        src = QgsProject.instance().mapLayer(err.layer_id)
+        src_crs = src.crs() if src is not None else crs
+        key = src_crs.authid() or src_crs.toWkt()
+        if key not in cache:
+            cache[key] = _tx(src_crs, crs)
+        p = safe_point(err.geometry)
+        if p.isNull():
+            continue
+        try:
+            p.transform(cache[key])
+        except QgsCsException:  # outside the map projection: no mark, still in the list
+            continue
+        out.append((i, err.severity, p))
+    return out
 
-    def clear(self):
-        lyr = self.layer()
-        if lyr is not None:
-            QgsProject.instance().removeMapLayer(lyr.id())
-        self.layer_id = None
-        self._fids = {}
-        root = QgsProject.instance().layerTreeRoot()
-        group = root.findGroup(GROUP_NAME)
-        if group is not None and not group.children():
-            root.removeChildNode(group)
 
-    def rebuild(self, errors, crs):
-        self.clear()
-        lyr = QgsVectorLayer(
-            "Point?field=eid:integer&field=severity:string(10)&field=check:string(30)"
-            "&field=title:string(60)&field=layer:string(80)&field=feature_id:integer&field=message:string(250)",
-            LAYER_NAME, "memory")
-        lyr.setCrs(crs)
-        feats, order = [], []
-        cache = {}
-        for i, err in enumerate(errors):
-            if err.status != "open" or err.geometry is None or err.geometry.isNull():
-                continue
-            src = QgsProject.instance().mapLayer(err.layer_id)
-            src_crs = src.crs() if src is not None else crs
-            key = src_crs.authid() or src_crs.toWkt()
-            if key not in cache:
-                cache[key] = _tx(src_crs, crs)
-            p = safe_point(err.geometry)
-            if p.isNull():
-                continue
-            try:
-                p.transform(cache[key])
-            except QgsCsException:  # outside the map projection: no marker, still in the list
-                continue
-            f = QgsFeature(lyr.fields())
-            f.setGeometry(p)
-            f.setAttributes([i, err.severity, err.check, CHECKS[err.check].title, err.layer_name, int(err.fid), err.message])
-            feats.append(f)
-            order.append(i)
-        ok, added = lyr.dataProvider().addFeatures(feats)
-        if ok:
-            self._fids = {i: f.id() for i, f in zip(order, added)}
-        cats = []
-        for sev, color in SEVERITY_COLORS.items():
-            sym = QgsMarkerSymbol.createSimple({
-                "name": "circle", "color": color, "outline_color": "#ffffff",
-                "outline_width": "0.4", "size": "3.2",
-            })
-            cats.append(QgsRendererCategory(sev, sym, sev.capitalize()))
-        lyr.setRenderer(QgsCategorizedSymbolRenderer("severity", cats))
-        project = QgsProject.instance()
-        project.addMapLayer(lyr, False)
-        root = project.layerTreeRoot()
-        group = root.findGroup(GROUP_NAME) or root.insertGroup(0, GROUP_NAME)
-        group.insertLayer(0, lyr)
-        self.layer_id = lyr.id()
-        return lyr
+class ErrorMarks:
+    """One dot per open problem, coloured by severity, drawn on the map canvas.
+
+    Like Topology Checker Pro, nothing is added to the Layers panel or the project:
+    the dots are canvas items that go away with the panel and can be hidden.
+    """
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        self.visible = True
+        self._errors = []
+        self._skip = set()  # error indexes no longer marked (ignored)
+        self._items = []  # one vertex marker per problem
+        self.count = 0
+        canvas.destinationCrsChanged.connect(self.redraw)
+
+    def rebuild(self, errors):
+        self._errors, self._skip = list(errors), set()
+        self.redraw()
 
     def remove(self, index):
-        lyr = self.layer()
-        fid = self._fids.pop(index, None)
-        if lyr is not None and fid is not None:
-            lyr.dataProvider().deleteFeatures([fid])
-            lyr.triggerRepaint()
+        self._skip.add(index)
+        self.redraw()
+
+    def set_visible(self, on):
+        self.visible = bool(on)
+        for m in self._items:
+            m.setVisible(self.visible)
+
+    def redraw(self, *_):
+        self._drop()
+        crs = self.canvas.mapSettings().destinationCrs()
+        by_sev = {}
+        for i, sev, p in _error_points(self._errors, crs):
+            if i not in self._skip:
+                by_sev.setdefault(sev, []).append(p.asPoint())
+        for sev in reversed(list(SEVERITY_COLORS)):  # the most serious drawn last, on top
+            for p in by_sev.get(sev, ()):
+                m = QgsVertexMarker(self.canvas)
+                m.setIconType(_CIRCLE)
+                m.setIconSize(11)
+                m.setPenWidth(1)
+                m.setColor(QColor("#ffffff"))
+                m.setFillColor(QColor(SEVERITY_COLORS[sev]))
+                m.setCenter(p)
+                m.setVisible(self.visible)
+                self._items.append(m)
+        self.count = len(self._items)
+
+    def _drop(self):
+        for m in self._items:
+            try:
+                self.canvas.scene().removeItem(m)
+            except RuntimeError:  # the canvas is already gone
+                pass
+        self._items = []
+        self.count = 0
+
+    def clear(self):
+        self._errors, self._skip = [], set()
+        self._drop()
+
+    def cleanup(self):
+        self.clear()
+        try:
+            self.canvas.destinationCrsChanged.disconnect(self.redraw)
+        except (TypeError, RuntimeError):
+            pass
+
+
+def problems_layer(errors, crs):
+    """A point layer of the open problems, for exporting (never added to the project)."""
+    lyr = QgsVectorLayer(
+        "Point?field=severity:string(10)&field=check:string(30)&field=title:string(60)"
+        "&field=layer:string(80)&field=feature_id:integer&field=message:string(250)",
+        "horus_qc_problems", "memory")
+    lyr.setCrs(crs)
+    feats = []
+    for i, _sev, p in _error_points(errors, crs):
+        err = errors[i]
+        f = QgsFeature(lyr.fields())
+        f.setGeometry(p)
+        f.setAttributes([err.severity, err.check, CHECKS[err.check].title, err.layer_name, int(err.fid), err.message])
+        feats.append(f)
+    lyr.dataProvider().addFeatures(feats)
+    return lyr
+
+
+def remove_old_error_layer():
+    """Horus up to 2.0 put a "Horus QC errors" layer in a "Horus QC" group: take it out of projects."""
+    project = QgsProject.instance()
+    old = [lyr.id() for lyr in project.mapLayersByName(OLD_LAYER_NAME) if lyr.providerType() == "memory"]
+    if old:
+        project.removeMapLayers(old)
+    root = project.layerTreeRoot()
+    group = root.findGroup(OLD_GROUP_NAME)
+    if group is not None and not group.children():
+        root.removeChildNode(group)
+    return len(old)
 
 
 class Highlighter:
