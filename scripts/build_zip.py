@@ -39,6 +39,9 @@ def build_zip(version):
 
 
 def write_plugins_xml(md, version):
+    # QGIS names the plugin folder after <file_name> cut at its first dot, so it must be
+    # "<package>.<version>.zip" (as plugins.qgis.org writes it): "horus_qc-2.2.0.zip" would
+    # become a "horus_qc-2" folder and the install fails. The release asset keeps its own name.
     today = datetime.date.today().isoformat()
     esc = lambda s: html.escape(s.strip(), quote=True)  # noqa: E731
     xml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -51,7 +54,7 @@ def write_plugins_xml(md, version):
     <qgis_maximum_version>{qmax}</qgis_maximum_version>
     <supports_qt6>True</supports_qt6>
     <homepage>{repo}</homepage>
-    <file_name>{pkg}-{v}.zip</file_name>
+    <file_name>{pkg}.{v}.zip</file_name>
     <icon>{repo}/raw/main/{pkg}/icons/horus.png</icon>
     <author_name>{author}</author_name>
     <download_url>{repo}/releases/download/v{v}/{pkg}-{v}.zip</download_url>

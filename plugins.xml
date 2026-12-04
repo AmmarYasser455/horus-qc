@@ -15,7 +15,7 @@ Topology logic is ported from OVC (https://github.com/AmmarYasser455/ovc).</abou
     <qgis_maximum_version>4.99.0</qgis_maximum_version>
     <supports_qt6>True</supports_qt6>
     <homepage>https://github.com/AmmarYasser455/horus-qc</homepage>
-    <file_name>horus_qc-2.2.0.zip</file_name>
+    <file_name>horus_qc.2.2.0.zip</file_name>
     <icon>https://github.com/AmmarYasser455/horus-qc/raw/main/horus_qc/icons/horus.png</icon>
     <author_name>Ammar Yasser</author_name>
     <download_url>https://github.com/AmmarYasser455/horus-qc/releases/download/v2.2.0/horus_qc-2.2.0.zip</download_url>
