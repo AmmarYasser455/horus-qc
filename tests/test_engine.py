@@ -110,7 +110,8 @@ class EngineTest(unittest.TestCase):
         self.assertNotIn("b_tiny", found)  # 'tiny', 'wobbly' and 'spike' are clean topology
 
     def test_live_check_runs_every_local_check(self):
-        self.assertEqual(LIVE_CHECKS, set(CHECKS) - {"r_isolated"})
+        # whole-network roads and the reference hints (they need the reference loaded) run with Check only
+        self.assertEqual(LIVE_CHECKS, set(CHECKS) - {"r_isolated", "b_ref_missing", "b_ref_split"})
         self.b.startEditing()
         fid = fid_of(self.b, "edge")
         errs = live_check(settings(), self.b, self.r, self.g, building_fids={fid})
@@ -145,3 +146,60 @@ class EngineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoadAccess(unittest.TestCase):
+    """A house packed inside a block with no road near it: an alley is probably missing."""
+
+    def setUp(self):
+        from tests.fixtures import sq
+
+        QgsProject.instance().removeAllMapLayers()
+        block = {}
+        for row in range(3):
+            for col in range(3):  # 3 x 3 houses of 10 m, wall to wall, from (0, 0) to (30, 30)
+                block["h%d%d" % (row, col)] = sq(col * 10, row * 10, 10)
+        block["lone"] = sq(200, 100, 10)  # on its own in the fields, far from any road
+        self.b = make_layer("building", block)
+        # the street runs 4 m south of the block: the bottom row has a road, the middle row is 14 m away
+        self.roads = {"street": "LINESTRING(-50 -4, 300 -4)"}
+        self.r = make_layer("road", self.roads)
+
+    def run_access(self, s=None):
+        s = s or settings()
+        s.enabled_checks = {"b_no_access"}
+        return [e for e in run_job(build_job(s, self.b, self.r, None, SCOPE_ALL)) if e.check == "b_no_access"]
+
+    def test_the_middle_house_has_no_road(self):
+        errs = self.run_access()
+        names = sorted(self.b.getFeature(e.fid)["name"] for e in errs)
+        # the two upper rows (14 and 24 m from the street, all with 3+ neighbours); not the bottom row (4 m),
+        # not the lone house (no neighbours, so not a missing alley)
+        self.assertEqual(names, ["h10", "h11", "h12", "h20", "h21", "h22"])
+        middle = next(e for e in errs if self.b.getFeature(e.fid)["name"] == "h11")
+        self.assertIn("No road within 6 m", middle.message)
+        self.assertIn("the nearest road is 14 m away", middle.message)
+        self.assertEqual(middle.extra["neighbours"], 8)
+        self.assertEqual(middle.definition.title, "No road reaches this building")
+
+    def test_an_alley_solves_it(self):
+        before = {e.fid for e in self.run_access()}
+        self.assertIn(fid_of(self.b, "h11"), before)
+        self.r = make_layer("road", dict(self.roads, alley="LINESTRING(15 -4, 15 15)"))  # up to the middle house
+        after = {e.fid for e in self.run_access()}
+        self.assertNotIn(fid_of(self.b, "h11"), after)
+
+    def test_distance_setting(self):
+        s = settings()
+        s.road_access_m = 15.0  # the middle row's 14 m is now close enough
+        names = sorted(self.b.getFeature(e.fid)["name"] for e in self.run_access(s))
+        self.assertNotIn("h11", names)
+        self.assertIn("h21", names)  # the top row is 24 m away
+
+    def test_runs_live_and_needs_a_road_layer(self):
+        self.assertIn("b_no_access", LIVE_CHECKS)
+        s = settings()
+        s.enabled_checks = {"b_no_access"}
+        self.assertEqual(run_job(build_job(s, self.b, None, None, SCOPE_ALL)), [])  # no road layer: no guesses
+        errs = live_check(s, self.b, self.r, building_fids={fid_of(self.b, "h11")})
+        self.assertEqual([e.fid for e in errs if e.check == "b_no_access"], [fid_of(self.b, "h11")])

@@ -37,6 +37,7 @@ from qgis.core import (
     QgsFeatureRequest,
     QgsGeometry,
     QgsProject,
+    QgsRectangle,
     QgsTask,
     QgsVectorFileWriter,
     QgsVectorLayer,
@@ -48,10 +49,17 @@ from ..core.catalog import CHECKS, CRITICAL, HIGH, LIVE_CHECKS, LOW, MEDIUM, SEV
 from ..core.engine import Cancelled, run_job
 from ..core.grids import count_buildings, detect_fields, my_cells, time_left_text
 from ..core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED, SCOPE_SELECTED, ScopeError, build_job
-from ..core.settings import QcSettings, count_since, marks_shown, set_marks_shown, start_new_count
+from ..core.settings import (
+    QcSettings, count_since, earth_history, earth_layers, marks_shown, set_earth_history, set_earth_layers,
+    set_marks_shown, start_new_count,
+)
 from ..core.store import ADDED, BUILDING, CHANGED, DELETED, ROAD, LocalStore, keys_for, layer_identity
 from ..core.worklog import WorkTracker, now_text
-from .earth import EarthSync
+from .alleys import Blink, ShadowBoost, restore_left_boosts
+from .reference import ReferenceBuildings, reference_layer
+from ..core.settings import reference_allowed
+from .basehint import LADDER_CHOICES, MAX_FLOORS, BaseHint
+from .earth import HISTORY_AUTO, HISTORY_NEWEST, EarthSync, layers_kml, winter_date
 from .imagery import ESRI, Imagery, sources
 from .live import LiveChecker
 from .markers import ErrorMarks, Highlighter, problems_layer, remove_old_error_layer, zoom_to
@@ -133,7 +141,13 @@ class HorusDock(QDockWidget):
         self.marks = ErrorMarks(self.canvas)
         self.marks.set_visible(marks_shown())
         self.hl = Highlighter(self.canvas)
+        self.basehint = BaseHint(self.canvas, lambda: self.cb_buildings.currentLayer())
+        self.boost = ShadowBoost()
+        self.reference = ReferenceBuildings(lambda: self.settings)
+        self.blink = Blink()
         self.earth = EarthSync(self.canvas)
+        self.earth.history = earth_history()
+        self.earth.layers_source = self._earth_layers
         self.imagery = Imagery()
         self.live = LiveChecker(iface, lambda: self.settings, self.ignored_keys, self._live_area)
 
@@ -145,9 +159,14 @@ class HorusDock(QDockWidget):
         self.btn_earth = QToolButton()
         self.btn_earth.setText("Google Earth")
         self.btn_earth.setCheckable(True)
-        self.btn_earth.setToolTip("Google Earth Pro moves with the QGIS map. While the map stands still you can pan it "
-                                  "and use its history. Closed it? Vector › Horus QC › Reopen Google Earth.")
+        self.btn_earth.setToolTip("Google Earth Pro moves with the QGIS map and shows your buildings, roads, grid and "
+                                  "problems around it. While the map stands still you can pan it and use its history. "
+                                  "The arrow chooses what to show and the imagery date.")
         self.btn_earth.toggled.connect(lambda on: self.earth.set_on(on))
+        self.btn_earth.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.earth_menu = QMenu(self.btn_earth)
+        self.earth_menu.aboutToShow.connect(self._fill_earth_menu)
+        self.btn_earth.setMenu(self.earth_menu)
         self.btn_imagery = QToolButton()
         self.btn_imagery.setText("Imagery")
         self.btn_imagery.setToolTip("Satellite imagery under your layers: Esri World Imagery, or Google, Bing and any "
@@ -156,6 +175,14 @@ class HorusDock(QDockWidget):
         self.imagery_menu = QMenu(self.btn_imagery)
         self.imagery_menu.aboutToShow.connect(self._fill_imagery_menu)
         self.btn_imagery.setMenu(self.imagery_menu)
+        self.btn_hint = QToolButton()
+        self.btn_hint.setText("Base hint")
+        self.btn_hint.setCheckable(True)
+        self.btn_hint.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.hint_menu = QMenu(self.btn_hint)
+        self.hint_menu.aboutToShow.connect(self._fill_hint_menu)
+        self.btn_hint.setMenu(self.hint_menu)
+        self.btn_hint.toggled.connect(self.set_hint)
         self.btn_settings = QToolButton()
         self.btn_settings.setText("⚙ Settings")
         self.btn_settings.clicked.connect(self.open_settings)
@@ -163,6 +190,7 @@ class HorusDock(QDockWidget):
         top.addStretch(1)
         top.addWidget(self.btn_imagery)
         top.addWidget(self.btn_earth)
+        top.addWidget(self.btn_hint)
         top.addWidget(self.btn_settings)
         lay.addLayout(top)
 
@@ -172,6 +200,15 @@ class HorusDock(QDockWidget):
         lay.addWidget(self.tabs, 1)
         self.setWidget(root)
 
+        self.basehint.message.connect(lambda text, lvl: self.push(text, lvl, 6))
+        self.blink.message.connect(lambda text, lvl: self.push(text, lvl, 6))
+        self.reference.message.connect(lambda text, lvl: self.push(text, lvl, 8))
+        self.reference.changed.connect(self._on_reference)
+        self.reference.busy.connect(self._on_reference_busy)
+        self._on_reference(reference_layer() is not None)
+        self._apply_reference_allowed()
+        self.basehint.changed.connect(self._on_hint_changed)
+        self._on_hint_changed()
         self.earth.toggled.connect(self._on_earth)
         self.earth.message.connect(lambda text, lvl: self.push(text, lvl, 8))
         self.imagery.changed.connect(self._on_imagery)
@@ -251,6 +288,8 @@ class HorusDock(QDockWidget):
 
         live_before = self.chk_live.isChecked()
         exec_dialog(SettingsDialog(self))
+        self.reference.restyle()
+        self._apply_reference_allowed()
         if self.settings.live_check != live_before:
             self.chk_live.setChecked(self.settings.live_check)  # same as ticking it on the panel
         self.refresh()
@@ -296,6 +335,16 @@ class HorusDock(QDockWidget):
         self.chk_live.setChecked(self.settings.live_check)
         self.chk_live.toggled.connect(self.set_live)
         lay.addWidget(self.chk_live)
+        ref_row = QHBoxLayout()
+        self.btn_reference = QPushButton("Reference buildings")
+        self.btn_reference.setCheckable(True)
+        self.btn_reference.setToolTip("Show Google and Microsoft building footprints for your selected grid cells (or "
+                                      "the map view) as dashed outlines, to spot houses you missed or drew as one. "
+                                      "Downloaded once per area and kept on this computer. Then press Check for hints.")
+        self.btn_reference.clicked.connect(self._reference_clicked)
+        ref_row.addWidget(self.btn_reference)
+        ref_row.addStretch(1)
+        lay.addLayout(ref_row)
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         lay.addWidget(self.progress)
@@ -378,12 +427,59 @@ class HorusDock(QDockWidget):
         if self._grid_watch is not None:
             self._grid_watch.selectionChanged.connect(self._grid_selection_changed)
         self.live.watch(self.buildings(), self.roads(), self.grid())
+        self.basehint.watch(self.buildings())
+        self.basehint.redraw()
         self.work.watch(self.buildings(), self.roads(), self.grid())
         self._watch_grid_counts()
         self.refresh()
 
     def _grid_selection_changed(self, *_):
         self.refresh()
+
+    # ---------------------------------------------------------------- reference buildings
+    def _reference_clicked(self, *_):
+        if self.reference.task is not None:
+            self.reference.cancel()
+            return
+        if reference_layer() is not None and not self.btn_reference.isChecked():
+            self.reference.off()
+            return
+        self.load_reference()
+
+    def load_reference(self, ask=True):
+        """Reference buildings for the selected grid cells, else the map view."""
+        grid = self.grid()
+        if grid is not None and grid.selectedFeatureCount():
+            rect = QgsRectangle()
+            rect.setMinimal()
+            for f in grid.getSelectedFeatures():
+                if f.hasGeometry():
+                    rect.combineExtentWith(f.geometry().boundingBox())
+            crs = grid.crs()
+        else:
+            rect, crs = self.canvas.extent(), self.canvas.mapSettings().destinationCrs()
+        return self.reference.load(rect, crs, self._ask_reference if ask else (lambda: True))
+
+    def _ask_reference(self):
+        answer = QMessageBox.question(self, "Reference buildings", self.reference.ask_text())
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _apply_reference_allowed(self):
+        """Off in Settings (or by the organisation): no button, and the footprints leave the map."""
+        allowed = reference_allowed(self.settings)
+        self.btn_reference.setVisible(allowed)
+        if not allowed and reference_layer() is not None:
+            self.reference.off()
+
+    def _on_reference(self, shown):
+        self.btn_reference.blockSignals(True)
+        self.btn_reference.setChecked(bool(shown))
+        self.btn_reference.blockSignals(False)
+        self.btn_reference.setText("Reference buildings: on" if shown else "Reference buildings")
+
+    def _on_reference_busy(self, busy):
+        self.btn_reference.setText("Loading… (click to stop)" if busy else
+                                   ("Reference buildings: on" if reference_layer() is not None else "Reference buildings"))
 
     # ---------------------------------------------------------------- marks
     def set_marks_visible(self, on):
@@ -500,6 +596,7 @@ class HorusDock(QDockWidget):
         self.tree.blockSignals(True)
         self.tree.clear()
         self.order, self.items, self.groups = [], {}, {}
+        self.earth.refresh_layers()
         by_check = {}
         for i, e in enumerate(errors):
             if e.status == "open":
@@ -584,6 +681,7 @@ class HorusDock(QDockWidget):
 
     def _on_item_selected(self):
         self._update_buttons()
+        self.earth.refresh_layers()
         _i, err = self.selected_error()
         if err is None:
             items = self.tree.selectedItems()
@@ -636,6 +734,7 @@ class HorusDock(QDockWidget):
         self._save_ignored(keys)
         err.status = "ignored"
         self.marks.remove(i)
+        self.earth.refresh_layers()
         pos = self.order.index(i)
         self.order.remove(i)
         it = self.items.pop(i)
@@ -777,6 +876,16 @@ class HorusDock(QDockWidget):
         off.setEnabled(bool(now))
         off.triggered.connect(lambda *_: self.imagery.off())
         menu.addAction("Add Google, Bing or other imagery…").triggered.connect(self._how_to_add_imagery)
+        menu.addSection("See alleys between houses")
+        boost = menu.addAction("Shadow boost: stronger contrast")
+        boost.setCheckable(True)
+        boost.setChecked(self.boost.on)
+        boost.setToolTip("Darker shadows and more contrast, so the dark lines of narrow alleys stand out")
+        boost.toggled.connect(self.boost.set_on)
+        blink = menu.addAction("Blink compare: top imagery off and on")
+        blink.setCheckable(True)
+        blink.setChecked(self.blink.on)
+        blink.toggled.connect(self.blink.set_on)
 
     def _layers_removed(self, *_):
         if not self._closed:  # the imagery layer may have been removed by hand
@@ -795,6 +904,147 @@ class HorusDock(QDockWidget):
             "1. In the Browser panel, right-click XYZ Tiles › New Connection…\n"
             "2. Give it a name and paste the tile URL your team uses, then OK.\n\n"
             "It then appears in this menu. Use imagery under the terms your organisation has with its provider.")
+
+    # ---------------------------------------------------------------- base hint
+    def set_hint(self, on):
+        """Show the base ghost of selected buildings; the first time, pick the lean."""
+        if on and self.basehint.lean is None:
+            self.pick_lean()
+            return
+        self.basehint.set_on(on)
+
+    def pick_lean(self):
+        if self.buildings() is None:
+            self.push("Choose your buildings layer on the Check tab first.", 1)
+            self._on_hint_changed()
+            return
+        self.basehint.start_pick(self._ask_floors)
+        self._on_hint_changed()
+
+    def _ask_floors(self):
+        from qgis.PyQt.QtWidgets import QInputDialog
+
+        floors, ok = QInputDialog.getInt(self, "Base hint", "How many floors does this building have?", 1, 1, MAX_FLOORS)
+        return floors if ok else None
+
+    def hint_floors(self, delta):
+        self.basehint.set_floors(self.basehint.floors + delta)
+        if not self.basehint.on:
+            self.basehint.set_on(True)
+        self.push("Base hint: %d floor%s" % (self.basehint.floors, "" if self.basehint.floors == 1 else "s"), 0, 2)
+
+    def _on_hint_changed(self):
+        h = self.basehint
+        self.btn_hint.blockSignals(True)
+        self.btn_hint.setChecked(h.on and h.lean is not None)
+        self.btn_hint.blockSignals(False)
+        self.btn_hint.setText("Base hint: %d fl" % h.floors if h.on and h.lean is not None else "Base hint")
+        self.btn_hint.setToolTip("A dashed ghost of the selected building, shifted from its roof to where its base "
+                                 "should be. Lean: %s. Horus never moves a building: the ghost is a guide." % h.lean_text())
+
+    def _fill_hint_menu(self):
+        menu, h = self.hint_menu, self.basehint
+        menu.clear()
+        info = menu.addAction("Lean: %s" % h.lean_text())
+        info.setEnabled(False)
+        menu.addAction("Pick the lean…" if h.lean is None else "Pick the lean again…").triggered.connect(
+            lambda *_: self.pick_lean())
+        menu.addSection("Floor ladder: every floor at once, numbered")
+        for n, label in [(0, "Off: one ghost only")] + [(k, "Up to %d floors" % k) for k in LADDER_CHOICES]:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(h.ladder == n)
+            act.setEnabled(h.lean is not None)
+            act.triggered.connect(lambda _c=False, k=n: (self.basehint.set_ladder(k), self.basehint.set_on(True)))
+        menu.addSection("Highlighted floor" if h.ladder else "Floors of the selected building")
+        for n in range(1, 9):
+            act = menu.addAction("%d floor%s" % (n, "" if n == 1 else "s"))
+            act.setCheckable(True)
+            act.setChecked(h.floors == n)
+            act.setEnabled(h.lean is not None)
+            act.triggered.connect(lambda _c=False, k=n: (self.basehint.set_floors(k), self.basehint.set_on(True)))
+        menu.addSeparator()
+        clear = menu.addAction("Forget the lean")
+        clear.setEnabled(h.lean is not None)
+        clear.triggered.connect(lambda *_: h.clear_lean())
+
+    # ---------------------------------------------------------------- google earth
+    def _earth_layers(self):
+        _i, err = self.selected_error()
+        return layers_kml(self.canvas, earth_layers(), self.buildings(), self.roads(), self.grid(),
+                          self.grid_fields()[0], self.errors, err)
+
+    def _fill_earth_menu(self):
+        menu, shown = self.earth_menu, earth_layers()
+        menu.clear()
+        menu.addSection("Show in Google Earth")
+        for kind, label in (("buildings", "My buildings"), ("roads", "My roads"), ("grid", "Grid cells and their IDs"),
+                            ("problems", "Problems and the selected one")):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(kind in shown)
+            act.toggled.connect(lambda on, k=kind: self.set_earth_layer(k, on))
+        menu.addSection("Imagery date")
+        now = self.earth.history
+        for value, label in ((HISTORY_AUTO, "Google Earth decides (its history slider)"),
+                             (HISTORY_NEWEST, "Newest imagery")):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(now == value)
+            act.triggered.connect(lambda _c=False, v=value: self.set_earth_history(v))
+        dated = now not in (HISTORY_AUTO, HISTORY_NEWEST)
+        act = menu.addAction("Imagery of %s…" % now if dated else "Imagery of a date…")
+        act.setCheckable(True)
+        act.setChecked(dated)
+        act.triggered.connect(lambda *_: self.choose_earth_date())
+        winter = winter_date()
+        menu.addAction("Winter imagery, long shadows (nearest to %s)" % winter).triggered.connect(
+            lambda *_: self.set_earth_history(winter))
+        menu.addSeparator()
+        menu.addAction("Reopen Google Earth").triggered.connect(lambda *_: self.earth.reopen())
+
+    def set_earth_layer(self, kind, on):
+        shown = earth_layers()
+        shown = shown | {kind} if on else shown - {kind}
+        set_earth_layers(shown)
+        self.earth.refresh_layers()
+
+    def set_earth_history(self, value):
+        set_earth_history(value)
+        self.earth.set_history(value)
+        if value == HISTORY_NEWEST:
+            self.push("Google Earth: newest imagery.", 0, 3)
+        elif value:
+            self.push("Google Earth: imagery of %s (or the nearest date it has)." % value, 0, 4)
+
+    def choose_earth_date(self):
+        from qgis.PyQt.QtCore import QDate
+        from qgis.PyQt.QtWidgets import QDateEdit, QDialog, QDialogButtonBox
+
+        from ..compat import exec_dialog
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Google Earth imagery date")
+        lay = QVBoxLayout(dlg)
+        note = QLabel("Google Earth shows its imagery of this date, or the nearest one it has. "
+                      "Moving the QGIS map keeps this date.")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        edit = QDateEdit()
+        edit.setCalendarPopup(True)
+        edit.setDisplayFormat("yyyy-MM-dd")
+        edit.setMinimumDate(QDate(1984, 1, 1))
+        edit.setMaximumDate(QDate.currentDate())
+        now = self.earth.history
+        start = QDate.fromString(now, "yyyy-MM-dd") if now not in (HISTORY_AUTO, HISTORY_NEWEST) else QDate()
+        edit.setDate(start if start.isValid() else QDate.currentDate().addYears(-1))
+        lay.addWidget(edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if exec_dialog(dlg):
+            self.set_earth_history(edit.date().toString("yyyy-MM-dd"))
 
     def _on_earth(self, on):
         self.btn_earth.blockSignals(True)
@@ -890,7 +1140,7 @@ class HorusDock(QDockWidget):
                 pass
         self._grid_wiring = []
         signals = []
-        for lyr in (self.buildings(), self.grid()):
+        for lyr in (self.buildings(), self.roads(), self.grid()):
             if lyr is not None:
                 signals += [lyr.featureAdded, lyr.featureDeleted, lyr.geometryChanged, lyr.afterCommitChanges,
                             lyr.afterRollBack, lyr.dataChanged]
@@ -908,6 +1158,7 @@ class HorusDock(QDockWidget):
 
     def _schedule_recount(self, *_):
         self._recount.start()
+        self.earth.refresh_layers()  # what Google Earth shows follows your edits
 
     def refresh_grids(self):
         """Fill "Your grids": active cells, buildings inside, buildings edited, time left."""
@@ -1013,6 +1264,10 @@ class HorusDock(QDockWidget):
     # ================================================================ lifecycle
     def _on_read_project(self, *_):
         remove_old_error_layer()
+        restore_left_boosts()
+        if self.boost.on:
+            self.boost.set_on(True)
+        self.basehint.load()
         self._autodetect_layers()
         self._on_imagery(self.imagery.current())
         self.refresh()
@@ -1047,6 +1302,10 @@ class HorusDock(QDockWidget):
             except (TypeError, RuntimeError):
                 pass
         self.hl.clear()
+        self.basehint.cleanup()
+        self.blink.cleanup()
+        self.boost.cleanup()
+        self.reference.cleanup()
         self.marks.cleanup()
         self.store.close()
         project = QgsProject.instance()

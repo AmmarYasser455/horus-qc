@@ -98,6 +98,33 @@ _CHECKS = [
          "If the building really encroaches on the road, press Ignore and report it."),
     ),
     CheckDef(
+        "b_no_access", BUILDING, "No road reaches this building", LOW,
+        "The building sits inside a block of houses and no road comes near it. In a village every house is "
+        "reached by some street or alley, so one is probably missing between the houses.",
+        ("Look along the narrow gaps next to it in the imagery: switch imagery, or use Shadow boost to see the "
+         "shadow lines of alleys.",
+         "If there is an alley or path, draw it as a road joined to the network.",
+         "If the house is reached through another one or a courtyard, press Ignore."),
+    ),
+    CheckDef(
+        "b_ref_missing", BUILDING, "Reference sees a building you haven't drawn", LOW,
+        "Google or Microsoft footprints (AI on imagery of 2023-2024) show a building here, and your layer has "
+        "none. Houses under trees or in fields are easy to miss. Shown only with Reference buildings loaded.",
+        ("Look closely at the imagery here; try older imagery in Google Earth, before the trees grew.",
+         "If there is a building, draw it from the imagery (don't copy the reference outline).",
+         "If it was demolished, or the reference is wrong, press Ignore."),
+        live=False,  # needs the reference buildings, loaded with Check
+    ),
+    CheckDef(
+        "b_ref_split", BUILDING, "Reference sees several buildings in yours", LOW,
+        "Google or Microsoft footprints show two or more buildings where you drew one: maybe attached houses "
+        "drawn as one. Shown only with Reference buildings loaded.",
+        ("Look for a shadow line, a parapet or a change of roof colour across the roof.",
+         "If they are separate houses, split it with the Split Features tool.",
+         "If it really is one building, press Ignore."),
+        live=False,
+    ),
+    CheckDef(
         "b_crosses_grid", BUILDING, "Building crosses grid edge", MEDIUM,
         "The building is cut by a grid boundary. It belongs to the grid that holds its centre.",
         ("If its centre is in your grid, correct it as usual.",

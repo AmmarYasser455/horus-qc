@@ -52,6 +52,43 @@ def set_marks_shown(on):
     QSettings().setValue(SHOW_MARKS, bool(on))
 
 
+EARTH_LAYERS = PREFIX + "earth_layers"
+EARTH_HISTORY = PREFIX + "earth_history"
+
+
+def earth_layers():
+    """What Horus sends to Google Earth besides the camera: buildings, roads, grid, problems (all by default)."""
+    raw = QSettings().value(EARTH_LAYERS, None)
+    if raw is None:
+        return {"buildings", "roads", "grid", "problems"}
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    return {k for k in items if k in ("buildings", "roads", "grid", "problems")}
+
+
+def set_earth_layers(kinds):
+    QSettings().setValue(EARTH_LAYERS, ",".join(sorted(kinds)))
+
+
+def earth_history():
+    """'' (Google Earth decides), 'newest', or a date 'YYYY-MM-DD'."""
+    return str(QSettings().value(EARTH_HISTORY, "") or "")
+
+
+def set_earth_history(value):
+    QSettings().setValue(EARTH_HISTORY, value or "")
+
+
+def network_forbidden():
+    """True when the organisation set HORUS_QC_NO_NETWORK=1: Horus then never downloads anything."""
+    import os
+
+    return os.environ.get("HORUS_QC_NO_NETWORK", "").strip().lower() in ("1", "true", "yes")
+
+
+def reference_allowed(settings):
+    return bool(getattr(settings, "reference_allowed", True)) and not network_forbidden()
+
+
 def _default_editor():
     try:
         return getpass.getuser()
@@ -70,6 +107,11 @@ class QcSettings:
     # building vs road / grid
     road_buffer_m: float = 1.0
     road_min_overlap_m2: float = 0.5
+    road_access_m: float = 6.0  # "No road reaches this building" beyond this distance
+    # reference buildings (Google + Microsoft footprints)
+    reference_allowed: bool = True  # an organisation can switch the only download off
+    reference_country: str = "EGY"
+    reference_min_confidence: float = 0.7
     grid_edge_m: float = 5.0
     # roads
     connect_tolerance_m: float = 0.05
@@ -150,6 +192,8 @@ SETTING_SPECS = [
     ("gap_tolerance_m", "Hairline gap tolerance (m)", 0.0, 5.0, 0.05, 2, "Building overlaps"),
     ("road_buffer_m", "Road half-width buffer (m)", 0.0, 30.0, 0.25, 2, "Buildings vs roads & grids"),
     ("road_min_overlap_m2", "Min building-on-road area (m²)", 0.0, 50.0, 0.1, 2, "Buildings vs roads & grids"),
+    ("road_access_m", "No road reaches a building in a block farther than (m)", 1.0, 15.0, 0.5, 1,
+     "Buildings vs roads & grids"),
     ("grid_edge_m", "Ignore road ends within (m) of grid edge", 0.0, 100.0, 1.0, 1, "Buildings vs roads & grids"),
     ("connect_tolerance_m", "Roads connected if closer than (m)", 0.0, 2.0, 0.01, 2, "Roads"),
     ("undershoot_m", "Undershoot search distance (m)", 0.0, 50.0, 0.5, 1, "Roads"),

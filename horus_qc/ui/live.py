@@ -111,7 +111,9 @@ class LiveChecker(QObject):
         if self.buildings is None or self.roads is None or not road_fids:
             return set()
         to_buildings = transformer(self.roads.crs(), self.buildings.crs())
-        reach = metres_to_units(self.settings().road_buffer_m + 1.0, self.buildings.crs())
+        s = self.settings()
+        # buildings a road edit can concern: on its corridor, or newly reached by it (a new alley)
+        reach = metres_to_units(max(s.road_buffer_m, getattr(s, "road_access_m", 0.0)) + 1.0, self.buildings.crs())
         out = set()
         for f in self.roads.getFeatures(QgsFeatureRequest().setFilterFids(list(road_fids)).setNoAttributes()):
             if f.hasGeometry():
