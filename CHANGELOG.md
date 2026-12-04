@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (planned 2.2.0)
+## 2.2.0 (2026-12-05)
 
 ### Added
 - **Google Earth shows your layers**: buildings, roads, grid cells with their IDs and the problems around the map view, with the selected problem highlighted (Google Earth ▾ menu to choose).
