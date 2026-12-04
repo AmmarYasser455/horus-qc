@@ -7,10 +7,12 @@ import sqlite3
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET  # nosec B405 - tests parse KML Horus wrote
 
 from qgis.PyQt.QtCore import QCoreApplication, QSettings
 from qgis.core import (
-    QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsProject, QgsRectangle, QgsVectorFileWriter, QgsVectorLayer,
+    QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsPointXY, QgsProject, QgsRasterLayer, QgsRectangle,
+    QgsVectorFileWriter, QgsVectorLayer,
 )
 from qgis.gui import QgsMapCanvas
 
@@ -18,7 +20,7 @@ from horus_qc.core.jobs import SCOPE_ALL
 from horus_qc.core.settings import COUNT_SINCE, OBSOLETE, PREFIX, QcSettings, count_since, start_new_count
 from horus_qc.core.store import BUILDING, ROAD, LocalStore, keys_for, layer_identity
 from horus_qc.core.worklog import WorkTracker, today_text
-from horus_qc.ui.earth import EarthSync, camera_for
+from horus_qc.ui.earth import HISTORY_NEWEST, EarthSync, _features_kml, camera_for, geometry_kml
 from tests.fixtures import fid_of, make_layer, sq
 
 PKG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "horus_qc")
@@ -57,7 +59,8 @@ class DatabaseGuard(unittest.TestCase):
         "changeGeometry", "startEditing", "beginEditCommand", "endEditCommand", "rollBack",
     }
     # the in-memory layer built only to export the problem list, and the QgsSpatialIndex used while checking
-    ALLOWED = {("ui/markers.py", "addFeatures"), ("core/engine.py", "addFeature")}
+    ALLOWED = {("ui/markers.py", "addFeatures"), ("core/engine.py", "addFeature"),
+               ("ui/reference.py", "addFeatures")}  # Horus's own temporary layer of reference footprints
 
     def sources(self):
         for folder, _d, files in os.walk(PKG):
@@ -360,7 +363,8 @@ class Earth(unittest.TestCase):
         self.canvas.resize(800, 600)
         self.canvas.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:32631"))
         self.opened = []
-        self.e = EarthSync(self.canvas, os.path.join(tempfile.mkdtemp(), "e"), lambda p: self.opened.append(p) or True)
+        self.e = EarthSync(self.canvas, os.path.join(tempfile.mkdtemp(), "e"), lambda p: self.opened.append(p) or True,
+                           pid_of=lambda: -1)  # tests don't depend on a Google Earth running on this computer
         self.canvas.setExtent(QgsRectangle(500000, 0, 500400, 300))
 
     def tearDown(self):
@@ -399,13 +403,92 @@ class Earth(unittest.TestCase):
         self.e.cleanup()
         self.assertFalse(os.path.exists(folder))
 
-    def test_files_hold_only_a_camera(self):
+    def test_without_layers_only_a_camera_is_sent(self):
         self.e.set_on(True)
-        for p in (self.e.view_path, self.e.link_path):
+        for p in (self.e.view_path, self.e.link_path, self.e.layers_path):
             with open(p, encoding="utf-8") as fh:
                 text = fh.read()
+            ET.fromstring(text.encode("utf-8"))  # well-formed KML
             self.assertNotRegex(text, r"<(Polygon|Point|LineString|Placemark|coordinates)")
             self.assertNotIn("http://1", text)
+        with open(self.e.link_path, encoding="utf-8") as fh:
+            link = fh.read()
+        self.assertEqual(link.count("<NetworkLink>"), 2)  # the view, and your layers
+        self.assertIn("<refreshInterval>0.3</refreshInterval>", link)  # faster than the 1 s of 2.1
+
+    def test_history_date_goes_with_the_view(self):
+        self.e.set_on(True)
+        self.assertNotIn("gx:", self.view())  # Google Earth decides, as before
+        self.e.set_history("2019-06-01")
+        v = self.view()
+        ET.fromstring(v.encode("utf-8"))
+        self.assertIn("<gx:TimeStamp><when>2019-06-01</when></gx:TimeStamp>", v)
+        self.assertIn('name="historicalimagery" enabled="1"', v)
+        self.assertLess(v.index("gx:TimeStamp"), v.index("<longitude>"))  # where KML wants it
+        self.e.set_history(HISTORY_NEWEST)
+        self.assertIn('name="historicalimagery" enabled="0"', self.view())
+        self.assertNotIn("TimeStamp", self.view())
+        self.e.set_history("")
+        self.assertNotIn("gx:", self.view())
+
+    def test_geometries_become_kml(self):
+        poly = geometry_kml(QgsGeometry.fromWkt("POLYGON((31 30, 31.1 30, 31.1 30.1, 31 30, 31 30),"
+                                                "(31.02 30.01, 31.03 30.01, 31.03 30.02, 31.02 30.01))"))
+        self.assertIn("<outerBoundaryIs>", poly)
+        self.assertIn("<innerBoundaryIs>", poly)
+        self.assertIn("31.00000000,30.00000000,0", poly)
+        multi = geometry_kml(QgsGeometry.fromWkt("MULTIPOLYGON(((0 0, 1 0, 1 1, 0 0)),((5 5, 6 5, 6 6, 5 5)))"))
+        self.assertEqual(multi.count("<Polygon>"), 2)
+        self.assertTrue(multi.startswith("<MultiGeometry>"))
+        self.assertIn("<LineString>", geometry_kml(QgsGeometry.fromWkt("LINESTRING(0 0, 1 1)")))
+        self.assertIn("<Point>", geometry_kml(QgsGeometry.fromWkt("POINT(1 2)")))
+        curve = geometry_kml(QgsGeometry.fromWkt("CIRCULARSTRING(0 0, 1 1, 2 0)"))
+        self.assertGreater(curve.count(",0 "), 3)  # straightened into many points
+        for empty in (None, QgsGeometry(), QgsGeometry.fromWkt("POLYGON EMPTY")):
+            self.assertEqual(geometry_kml(empty), "")
+
+    def test_google_earth_is_opened_again_when_it_was_closed(self):
+        pid = {"now": None}  # Google Earth not running
+        self.e.pid_of = lambda: pid["now"]
+        self.e.set_on(True)
+        self.assertEqual(len(self.opened), 1)  # started Google Earth with the link
+        pid["now"] = 501  # it came up
+        self.e._check_earth()
+        self.assertEqual(len(self.opened), 1)  # it opened the link itself: no duplicate
+        self.e.set_on(False)
+        self.e.set_on(True)
+        self.assertEqual(len(self.opened), 1)  # same Google Earth still has it
+        pid["now"] = None  # closed by the user...
+        self.e.set_on(False)
+        self.e.set_on(True)
+        self.assertEqual(len(self.opened), 2)  # ...pressing the button opens it again (the reported bug)
+        pid["now"] = 777
+        self.e._check_earth()
+        self.assertEqual(len(self.opened), 2)
+        pid["now"] = 900  # closed and opened again by hand while the sync is on
+        self.e._check_earth()
+        self.assertEqual(len(self.opened), 3)
+        self.e._check_earth()
+        self.assertEqual(len(self.opened), 3)
+
+    def test_where_google_earth_cant_be_seen_it_opens_once(self):
+        from horus_qc.ui.earth import UNKNOWN
+
+        self.e.pid_of = lambda: UNKNOWN
+        self.e.set_on(True)
+        self.e.set_on(False)
+        self.e.set_on(True)
+        self.assertEqual(len(self.opened), 1)
+
+    def test_too_many_features_ask_to_zoom_in(self):
+        lyr = make_layer("building", {"a": sq(500000, 0, 10), "b": sq(500050, 0, 10), "c": sq(500100, 0, 10)},
+                         crs="EPSG:32631")
+        folder, n = _features_kml(lyr, self.canvas, "building", "Buildings", limit=2)
+        self.assertEqual(n, 0)
+        self.assertIn("zoom in", folder)
+        folder, n = _features_kml(lyr, self.canvas, "building", "Buildings", limit=10)
+        self.assertEqual(n, 3)
+        QgsProject.instance().removeMapLayer(lyr.id())
 
 
 class BrokenData(unittest.TestCase):
@@ -479,3 +562,136 @@ class SavedSettings(unittest.TestCase):
         self.assertGreaterEqual(moved, today_text())
         s.setValue(COUNT_SINCE, "garbage")
         self.assertEqual(count_since(), today_text() + " 00:00:00")
+
+
+class BaseHintMaths(unittest.TestCase):
+    def test_lean_per_floor_and_ghost(self):
+        from horus_qc.ui.basehint import describe, ghost_of, lean_between
+
+        crs = QgsCoordinateReferenceSystem("EPSG:32636")
+        dx, dy = lean_between(QgsPointXY(500010, 3300010), QgsPointXY(500007, 3300006), crs, floors=2)
+        self.assertAlmostEqual(dx, -1.5, places=6)
+        self.assertAlmostEqual(dy, -2.0, places=6)
+        self.assertEqual(describe(-1.5, -2.0), "2.50 m towards SW (217°)")
+        g = QgsGeometry.fromWkt(sq(500000, 3300000, 10))
+        ghost = ghost_of(g, crs, (dx, dy), 3)
+        self.assertAlmostEqual(ghost.boundingBox().xMinimum(), 500000 - 4.5, places=6)
+        self.assertAlmostEqual(ghost.boundingBox().yMinimum(), 3300000 - 6.0, places=6)
+        self.assertAlmostEqual(ghost.area(), g.area(), places=6)  # same shape, only moved
+        # works the same on a layer in degrees
+        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        ll = QgsGeometry.fromWkt("POLYGON((31.2 30.0, 31.2001 30.0, 31.2001 30.0001, 31.2 30.0001, 31.2 30.0))")
+        moved = ghost_of(ll, wgs, (0.0, -10.0), 1)
+        self.assertAlmostEqual((ll.centroid().asPoint().y() - moved.centroid().asPoint().y()) * 111000, 10.0, delta=0.2)
+        for nothing in (None, QgsGeometry()):
+            self.assertIsNone(ghost_of(nothing, crs, (dx, dy), 1))
+        self.assertIsNone(ghost_of(g, crs, None, 1))
+
+    def test_ladder_rungs_and_their_numbers(self):
+        from horus_qc.ui.basehint import ghosts_of, leading_corner
+
+        crs = QgsCoordinateReferenceSystem("EPSG:32636")
+        g = QgsGeometry.fromWkt(sq(500000, 3300000, 10))
+        rungs = ghosts_of(g, crs, (-1.0, -2.0), [1, 2, 3])
+        self.assertEqual([n for n, _g in rungs], [1, 2, 3])
+        self.assertAlmostEqual(rungs[2][1].boundingBox().xMinimum(), 500000 - 3.0, places=6)
+        corner = leading_corner(rungs[0][1], (-1.0, -2.0))  # leaning towards SW: the lower-left corner
+        self.assertAlmostEqual(corner.x(), 500000 - 1.0, places=6)
+        self.assertAlmostEqual(corner.y(), 3300000 - 2.0, places=6)
+        self.assertEqual(ghosts_of(None, crs, (1, 1), [1]), [])
+
+
+class AlleyHelpers(unittest.TestCase):
+    def setUp(self):
+        from osgeo import gdal
+
+        QgsProject.instance().removeAllMapLayers()
+        self.dir = tempfile.mkdtemp()
+        self.rasters = []
+        for name in ("top", "under"):
+            path = os.path.join(self.dir, name + ".tif")
+            ds = gdal.GetDriverByName("GTiff").Create(path, 4, 4, 3)
+            ds.SetGeoTransform((500000, 1, 0, 300, 0, -1))
+            ds = None
+            lyr = QgsRasterLayer(path, name)
+            QgsProject.instance().addMapLayer(lyr)
+            self.rasters.append(lyr)
+        # Layers-panel order: "top" above "under"
+        root = QgsProject.instance().layerTreeRoot()
+        node = root.findLayer(self.rasters[0].id())
+        clone = node.clone()
+        root.insertChildNode(0, clone)
+        node.parent().removeChildNode(node)
+
+    def tearDown(self):
+        QgsProject.instance().removeAllMapLayers()
+
+    def test_shadow_boost_and_back(self):
+        from horus_qc.ui.alleys import ORIGINAL, ShadowBoost, restore_left_boosts
+
+        b = ShadowBoost()
+        b.set_on(True)
+        for lyr in self.rasters:
+            f = lyr.brightnessFilter()
+            self.assertEqual((f.contrast(), f.brightness()), (45, -12))
+        later = QgsRasterLayer(self.rasters[0].source(), "added later")
+        QgsProject.instance().addMapLayer(later)
+        self.assertEqual(later.brightnessFilter().contrast(), 45)  # new imagery is boosted too
+        b.set_on(False)
+        for lyr in self.rasters + [later]:
+            f = lyr.brightnessFilter()
+            self.assertEqual((f.contrast(), f.brightness()), (0, 0))
+            self.assertEqual(lyr.customProperty(ORIGINAL, ""), "")
+        # a project saved with the boost on comes back normal
+        f = self.rasters[1].brightnessFilter()
+        f.setContrast(55)
+        f.setBrightness(-2)
+        self.rasters[1].setCustomProperty(ORIGINAL, "10,10")
+        restore_left_boosts()
+        self.assertEqual((f.contrast(), f.brightness()), (10, 10))
+        b.cleanup()
+
+    def test_blink_switches_the_top_imagery(self):
+        from horus_qc.ui.alleys import Blink
+
+        bl = Blink()
+        msgs = []
+        bl.message.connect(lambda text, _lvl: msgs.append(text))
+        bl.set_on(True)
+        self.assertTrue(bl.on)
+        self.assertIn("top ↔ under", msgs[-1])
+        top = self.rasters[0]
+        bl.set_on(False)
+        top.setOpacity(0.8)  # the user's own opacity is given back afterwards
+        bl.set_on(True)
+        node = QgsProject.instance().layerTreeRoot().findLayer(top.id())
+        states = set()
+        end = time.time() + 2.0
+        while time.time() < end:
+            QCoreApplication.processEvents()
+            states.add(top.opacity())
+            time.sleep(0.02)
+        self.assertEqual(states & {0.0, 1.0}, {0.0, 1.0})  # it blinked
+        self.assertTrue(node.itemVisibilityChecked())  # the tick never changes: no white flashes
+        bl.set_on(False)
+        self.assertAlmostEqual(top.opacity(), 0.8)
+        # a project saved mid-blink comes back with its opacity
+        from horus_qc.ui.alleys import BLINK_ORIGINAL, restore_left_boosts
+
+        top.setOpacity(0.0)
+        top.setCustomProperty(BLINK_ORIGINAL, "0.8")
+        restore_left_boosts()
+        self.assertAlmostEqual(top.opacity(), 0.8)
+        QgsProject.instance().layerTreeRoot().findLayer(self.rasters[1].id()).setItemVisibilityChecked(False)
+        bl.set_on(True)  # only one imagery ticked: nothing to compare
+        self.assertFalse(bl.on)
+        self.assertIn("needs two imagery layers", msgs[-1])
+        bl.cleanup()
+
+    def test_winter_date(self):
+        import datetime
+
+        from horus_qc.ui.earth import winter_date
+
+        self.assertEqual(winter_date(datetime.date(2026, 12, 4)), "2026-01-15")
+        self.assertEqual(winter_date(datetime.date(2026, 1, 10)), "2025-01-15")

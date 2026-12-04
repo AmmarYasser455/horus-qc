@@ -92,6 +92,8 @@ class Job:
     grid_geoms: list = field(default_factory=list)  # grid CRS
     edge_geoms: list = field(default_factory=list)  # grid_crs, where the data is cut
     ignored: set = field(default_factory=set)
+    reference: LayerData = None  # Google + Microsoft footprints, when loaded
+    reference_info: dict = field(default_factory=dict)  # fid -> (source, confidence)
 
 
 # --------------------------------------------------------------------------- run
@@ -142,6 +144,9 @@ def run_job(job, progress=None, is_cancelled=None):
         errors += _building_checks(job, b_m, r_m, grids_m, lambda f, m="": tick(0.05 + 0.6 * f, m))
     if job.roads is not None:
         errors += _road_checks(job, r_m, edge_m, lambda f, m="": tick(0.65 + 0.35 * f, m))
+    if job.buildings is not None and job.reference is not None and \
+            ("b_ref_missing" in job.enabled or "b_ref_split" in job.enabled):
+        errors += _reference_checks(job, b_m, metric_geoms(job.reference))
 
     for e in errors:
         if any(k in job.ignored for k in e.keys):
@@ -165,6 +170,11 @@ class _Emitter:
         self.out.append(
             QcError(check, self.ld.layer_id, self.ld.name, fid, g, msg, fid2, other, value, extra or {})
         )
+
+
+ACCESS_MAX_M = 15.0  # the neighbour margin loaded around checked buildings (jobs.NEIGHBOUR_MARGIN_M)
+ACCESS_NEIGHBOUR_M = 1.5  # buildings this close count as "around it"
+ACCESS_MIN_NEIGHBOURS = 2
 
 
 def _usable_polygons(gm):
@@ -309,6 +319,30 @@ def _building_checks(job, gm, roads_m, grids_m, tick):
                     "%.1f m² inside the corridor of road %s (±%g m)" % (best[0], best[1], s.road_buffer_m),
                     fid2=best[1], other=road_layer, value=best[0])
 
+    # ---- no road reaches a building packed among others (a missing alley)
+    if roads_m is not None and "b_no_access" in en:
+        reach = min(max(s.road_access_m, 0.5), ACCESS_MAX_M)
+        roads = {fid: g for fid, g in roads_m.items() if g is not None and not g.isNull() and not g.isEmpty()}
+        ridx = _index(roads) if roads else None
+        bidx = _index(usable) if usable else None
+        for i, fid in enumerate(scope):
+            if i % 250 == 0:
+                tick(0.8 + 0.05 * i / n, "Road access %d/%d" % (i + 1, n))
+            g = usable.get(fid)
+            if g is None:
+                continue
+            near = [roads[r] for r in ridx.intersects(expand(g.boundingBox(), reach))] if ridx else []
+            if any(g.distance(r) <= reach for r in near):
+                continue
+            around = [c for c in bidx.intersects(expand(g.boundingBox(), ACCESS_NEIGHBOUR_M))
+                      if c != fid and g.distance(usable[c]) <= ACCESS_NEIGHBOUR_M]
+            if len(around) < ACCESS_MIN_NEIGHBOURS:
+                continue  # a house on its own in the fields: not a missing alley
+            dist = min((g.distance(r) for r in roads.values()), default=None) if roads else None
+            where = ("the nearest road is %.0f m away" % dist) if dist is not None and dist <= 500                 else "no road nearby"
+            add("b_no_access", fid, g, "No road within %g m (%s); %d buildings around it" % (reach, where, len(around)),
+                value=dist, extra={"neighbours": len(around)})
+
     # ---- building vs grid
     if grids_m and ("b_crosses_grid" in en or "b_outside_grid" in en):
         gidx = _index({i: g for i, g in enumerate(grids_m)})
@@ -337,6 +371,51 @@ def _building_checks(job, gm, roads_m, grids_m, tick):
                 value=out_area)
     tick(1.0)
     return add.out
+
+
+# --------------------------------------------------------------------------- reference buildings
+REF_MIN_AREA_M2 = 15.0  # smaller reference shapes are sheds, cars, noise
+REF_COVERED = 0.3  # a reference building with less than this share under yours is "not drawn"
+REF_INSIDE = 0.5  # a reference building with at least this share inside one of yours belongs to it
+
+
+def _reference_checks(job, b_m, ref_m):
+    usable = _usable_polygons(b_m)
+    refs = {fid: g for fid, g in _usable_polygons(ref_m).items() if g.area() >= REF_MIN_AREA_M2}
+    if not refs:
+        return []
+    bidx = _index(usable) if usable else None
+    ridx = _index(refs)
+    out = []
+    if "b_ref_missing" in job.enabled:
+        add = _Emitter(job, job.reference)
+        for rid in sorted(f for f in job.reference.scope if f in refs):
+            r = refs[rid]
+            covered = 0.0
+            for bid in (bidx.intersects(r.boundingBox()) if bidx else []):
+                inter = polygonal(r.intersection(usable[bid]))
+                covered += inter.area() if not inter.isNull() else 0.0
+            if covered < REF_COVERED * r.area():
+                source, conf = job.reference_info.get(rid, ("", None))
+                how = "%s%s" % (source.capitalize() or "Reference", ", confidence %.2f" % conf if conf is not None else "")
+                add("b_ref_missing", rid, r, "A %.0f m² building in the reference (%s); none in your layer" % (r.area(), how),
+                    value=r.area())
+        out += add.out
+    if "b_ref_split" in job.enabled:
+        add = _Emitter(job, job.buildings)
+        for bid in sorted(f for f in job.buildings.scope if f in usable):
+            g = usable[bid]
+            inside = []
+            for rid in ridx.intersects(g.boundingBox()):
+                r = refs[rid]
+                inter = polygonal(g.intersection(r))
+                if not inter.isNull() and inter.area() >= REF_INSIDE * r.area():
+                    inside.append(rid)
+            if len(inside) >= 2:
+                add("b_ref_split", bid, g, "The reference has %d buildings inside this one" % len(inside),
+                    value=len(inside), extra={"reference": inside})
+        out += add.out
+    return out
 
 
 # --------------------------------------------------------------------------- roads

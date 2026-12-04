@@ -21,7 +21,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..core.catalog import BUILDING_CHECKS, ROAD_CHECKS
-from ..core.settings import SETTING_SPECS, TARGETS, QcSettings
+from ..core.settings import SETTING_SPECS, TARGETS, QcSettings, network_forbidden
 
 
 class SettingsDialog(QDialog):
@@ -137,6 +137,28 @@ class SettingsDialog(QDialog):
             lbl.setWordWrap(True)
             groups[group].addRow(lbl, sp)
             self.spins[attr] = sp
+
+        # ---------------------------------------------------------- reference buildings
+        rb = QGroupBox("Reference buildings (Google + Microsoft)")
+        rf = QFormLayout(rb)
+        self.chk_reference = QCheckBox("Allow Horus to download reference buildings")
+        self.chk_reference.setChecked(bool(self.s.reference_allowed))
+        self.chk_reference.toggled.connect(lambda v: self._set("reference_allowed", bool(v)))
+        if network_forbidden():
+            self.chk_reference.setChecked(False)
+            self.chk_reference.setEnabled(False)
+            self.chk_reference.setToolTip("Switched off by your organisation (HORUS_QC_NO_NETWORK)")
+        rf.addRow(self.chk_reference)
+        self.sp_confidence = self._dbl(self.s.reference_min_confidence, 0.5, 1.0, 0.05, "",
+                                       lambda v: self._set("reference_min_confidence", float(v)), 2)
+        rf.addRow("Show Google's footprints from confidence", self.sp_confidence)
+        ref_note = QLabel("This is the only thing Horus downloads. Off: the Reference buildings button is hidden and "
+                          "Horus never goes online. An organisation can switch it off for everyone with the "
+                          "environment variable HORUS_QC_NO_NETWORK=1.")
+        ref_note.setWordWrap(True)
+        ref_note.setStyleSheet("color: gray;")
+        rf.addRow(ref_note)
+        lay.addWidget(rb)
         lay.addStretch(1)
 
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -191,3 +213,6 @@ class SettingsDialog(QDialog):
         self.cb_date.setField(d.grid_date_field)
         self.cb_count.setField(d.grid_count_field)
         self.cb_counts.setCurrentIndex(max(0, self.cb_counts.findData(d.target_counts)))
+        if self.chk_reference.isEnabled():
+            self.chk_reference.setChecked(d.reference_allowed)
+        self.sp_confidence.setValue(d.reference_min_confidence)

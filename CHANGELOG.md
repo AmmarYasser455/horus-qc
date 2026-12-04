@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased (planned 2.2.0)
+
+### Added
+- **Google Earth shows your layers**: buildings, roads, grid cells with their IDs and the problems around the map view, with the selected problem highlighted (Google Earth ▾ menu to choose).
+- **Google Earth imagery date**: Google Earth decides, newest imagery, a date you choose, or winter imagery (long shadows show narrow alleys).
+- **Base hint**: a dashed ghost of the selected building where its base should be, from a lean you pick once; the **floor ladder** shows 1, 2, 3… floors at once, numbered, for villages where every house has its own height. Horus never moves a building.
+- **Seeing alleys**: Shadow boost (stronger contrast on your imagery) and Blink compare (the top imagery see-through and back), in the Imagery ▾ menu.
+- **Check: No road reaches this building**: a house packed inside a block with no road within 6 m, so an alley is probably missing. Runs live.
+- **Reference buildings (Google + Microsoft)**: footprints for your grid cells as dashed outlines, downloaded once per area after asking, kept on your computer; with Check hints *Reference sees a building you haven't drawn* and *Reference sees several buildings in yours*. Uses the QGIS proxy; can be switched off in Settings or for a whole organisation with HORUS_QC_NO_NETWORK=1. This is the only thing Horus downloads.
+
+### Changed
+- Google Earth follows the map faster (camera read every 0.3 s instead of 1 s).
+
+### Fixed
+- Pressing Google Earth after Google Earth was closed now opens it again (it only opened once per QGIS session).
+
 ## 2.1.0 (2026-12-04)
 
 ### Changed

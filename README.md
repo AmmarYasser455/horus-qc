@@ -99,9 +99,23 @@ Press **Imagery** at the top of the panel and pick a source. Horus shows it unde
 - **Google, Bing or your organisation's imagery**: Horus lists every tile connection saved in QGIS. Add one once in the Browser panel: right-click **XYZ Tiles › New Connection…**, name it and paste the tile URL your team uses. Horus ships no Google or Bing addresses, so use them under the terms your organisation has with the provider.
 
 ### Google Earth Pro (experimental)
-Open Google Earth Pro yourself first, then press **Google Earth** at the top of the panel: Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. It works through two small files on your computer that hold only a camera position. You can give it a keyboard shortcut: **Settings › Keyboard Shortcuts**, search *Horus*.
+Open Google Earth Pro yourself first, then press **Google Earth** at the top of the panel: Google Earth Pro moves with the QGIS map. The camera is sent only when the map moves, so while it stands still you can pan Google Earth and use its history. You can give it a keyboard shortcut: **Settings › Keyboard Shortcuts**, search *Horus*.
 
-## What it looks for (22 topology checks)
+The arrow next to the button chooses:
+- **What to show in Google Earth**: your buildings, roads, grid cells (with their IDs) and the problems around the map view, with the selected problem highlighted. Compare your outlines with Google Earth's imagery and its history. What you edit appears without saving.
+- **The imagery date**: Google Earth decides (its history slider), the newest imagery, or the imagery of a date you choose.
+
+For the quickest follow, set **Tools › Options › Navigation › Fly-To Speed** in Google Earth Pro to its fastest. It works through small files in a temporary folder on your computer. Google Earth reads them there; Horus sends nothing anywhere.
+
+### Reference buildings (Google + Microsoft)
+Press **Reference buildings** on the Check tab: Horus shows the Google Open Buildings and Microsoft building footprints for your selected grid cells (or the map view) as dashed outlines in a read-only layer, just above your imagery. Then **Check** adds two hints: *Reference sees a building you haven't drawn* (houses under trees or in fields) and *Reference sees several buildings in yours* (attached houses drawn as one).
+
+- It reads only the part of the footprints file that covers your area (about 2 km tiles), in the background, and keeps each tile on your computer: the next time is instant and offline.
+- The first time, Horus asks before downloading. The request tells the server (Source Cooperative) roughly which area you look at: if your work area is sensitive, check with your organisation first.
+- The footprints come from AI on imagery of 2023-2024 (data of September 2024): newer houses are missing and attached houses are sometimes merged or split. Licences: Google Open Buildings CC BY 4.0, Microsoft ODbL. Horus shows them as a guide and never copies them into your data.
+- Google's weak guesses are hidden: set the confidence in ⚙ Settings › *Reference buildings*.
+
+## What it looks for (23 topology checks)
 
 Everything is measured in **metres**, even when your data is in degrees (EPSG:4326).
 
@@ -111,12 +125,12 @@ Everything is measured in **metres**, even when your data is in degrees (EPSG:43
 | Several buildings in one feature · Duplicate building | Several roads in one feature · Duplicate road |
 | Building inside another · Overlapping buildings | Roads on top of each other |
 | Thin overlap on a shared wall · Tiny gap between buildings | Road stops short of junction · Road runs past junction |
-| Building on road | Dead end (T-junctions count as connected; road ends on the edge of your grid cells are fine) |
+| Building on road · No road reaches this building (a house inside a block with no street or alley near it) | Dead end (T-junctions count as connected; road ends on the edge of your grid cells are fine) |
 | Building crosses grid edge · Building outside all grids | Road not connected to network (Check only) |
 
 ## Privacy
 
-Horus QC makes **no network requests**. Everything runs locally on the layers in your project. When you show imagery, QGIS downloads the tiles of the area on screen from that imagery's provider; with the Google Earth sync on, Google Earth itself downloads imagery of the area you look at.
+Horus QC makes **no network requests** of its own, with one exception you start yourself: **Reference buildings** downloads the footprints of your area once, after asking (see above). Everything else runs locally on the layers in your project. When you show imagery, QGIS downloads the tiles of the area on screen from that imagery's provider; with the Google Earth sync on, Google Earth itself downloads imagery of the area you look at. The buildings, roads and problems Horus shows in Google Earth go through a file in a temporary folder on your computer: it is emptied when the sync stops and deleted when QGIS closes.
 
 ## Your data and database
 

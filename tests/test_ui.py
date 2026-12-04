@@ -287,6 +287,159 @@ class UiTest(unittest.TestCase):
         self.assertFalse(d.btn_earth.isChecked())
         self.assertEqual(len(opened), 1)
 
+    def test_google_earth_shows_your_layers_and_problems(self):
+        import xml.etree.ElementTree as ET  # nosec B405 - tests parse KML Horus wrote
+
+        from horus_qc.core.settings import EARTH_HISTORY, EARTH_LAYERS
+        from qgis.PyQt.QtCore import QSettings
+
+        d = self.dock
+        keep = {k: QSettings().value(k) for k in (EARTH_LAYERS, EARTH_HISTORY)}
+        try:
+            QSettings().remove(EARTH_LAYERS)  # all four by default
+            self.set_area(SCOPE_ALL)
+            self.run_checks()
+            self.iface.mapCanvas().setExtent(QgsRectangle(-300, -100, 1100, 600))  # the check zoomed to one problem
+            d.earth.opener = lambda p: True
+            d.btn_earth.setChecked(True)
+            layers = lambda: open(d.earth.layers_path, encoding="utf-8").read()  # noqa: E731
+            wait_for(lambda: False, 0.5)
+            kml = layers()
+            ET.fromstring(kml.encode("utf-8"))
+            for folder in ("<name>Grid</name>", "<name>Buildings (", "<name>Roads (", "<name>Problems ("):
+                self.assertIn(folder, kml)
+            self.assertIn("<name>cell</name>", kml)  # the grid cell's label
+            self.assertGreater(kml.count('styleUrl>#problem_'), 5)
+            self.assertIn('styleUrl>#selected<', kml)  # the first problem is selected
+            # what you edit shows up without saving
+            before = kml.count("<Placemark>")
+            self.b.startEditing()
+            f = QgsFeature(self.b.fields())
+            f.setGeometry(QgsGeometry.fromWkt(sq(300, 300, 8)))
+            self.b.addFeature(f)
+            wait_for(lambda: False, 0.6)
+            self.assertGreater(layers().count("<Placemark>"), before)
+            # switch kinds off from the menu
+            d._fill_earth_menu()
+            labels = [a.text() for a in d.earth_menu.actions()]
+            self.assertIn("My buildings", labels)
+            self.assertIn("Newest imagery", labels)
+            d.set_earth_layer("buildings", False)
+            wait_for(lambda: False, 0.5)
+            self.assertNotIn("<name>Buildings (", layers())
+            self.assertIn("<name>Roads (", layers())
+            # the imagery date, kept for next time
+            d.set_earth_history("2018-03-01")
+            self.assertIn("2018-03-01", open(d.earth.view_path, encoding="utf-8").read())
+            self.assertEqual(QSettings().value(EARTH_HISTORY), "2018-03-01")
+            # off: your layers leave Google Earth
+            d.btn_earth.setChecked(False)
+            self.assertNotIn("<Placemark>", layers())
+        finally:
+            for k, v in keep.items():
+                QSettings().setValue(k, v) if v is not None else QSettings().remove(k)
+            d.earth.history = ""
+
+    def test_base_hint_ghost_of_the_selected_building(self):
+        from qgis.core import QgsPointXY
+
+        d, h = self.dock, self.dock.basehint
+        canvas = self.iface.mapCanvas()
+        ladder_before = h.ladder
+        try:
+            h.set_ladder(0)  # one ghost first
+            h.clear_lean()
+            before = canvas.mapTool()
+            d.btn_hint.click()  # no lean yet: picking starts
+            self.assertIsNotNone(h._picker)
+            self.assertIs(canvas.mapTool(), h._picker)
+            self.assertFalse(d.btn_hint.isChecked())
+            h.floors_asker = lambda: 2  # the reference building has 2 floors
+            h._picked(QgsPointXY(100, 100), QgsPointXY(98, 96))  # roof corner, then base corner
+            self.assertIs(canvas.mapTool(), before)  # your tool is back
+            self.assertAlmostEqual(h.lean[0], -1.0, places=6)
+            self.assertAlmostEqual(h.lean[1], -2.0, places=6)
+            self.assertTrue(d.btn_hint.isChecked())
+            self.assertEqual(h.ghosts(), [])  # nothing selected
+            fid = fid_of(self.b, "clean")
+            self.b.selectByIds([fid])
+            (gfid, n, ghost, strong), = h.ghosts()
+            self.assertEqual((gfid, n, strong), (fid, 1, True))
+            self.assertEqual(len(h._bands), 1)
+            src = self.b.getFeature(fid).geometry().boundingBox()
+            self.assertAlmostEqual(ghost.boundingBox().xMinimum(), src.xMinimum() - 1.0, places=4)
+            self.plugin.act_up.trigger()
+            self.plugin.act_up.trigger()  # 3 floors
+            self.assertEqual(h.floors, 3)
+            self.assertAlmostEqual(h.ghosts()[0][2].boundingBox().yMinimum(), src.yMinimum() - 6.0, places=4)
+            # the floor ladder: every floor at once, numbered, the chosen one highlighted
+            h.set_ladder(5)
+            rungs = h.ghosts()
+            self.assertEqual([r[1] for r in rungs], [1, 2, 3, 4, 5])
+            self.assertEqual([r[1] for r in rungs if r[3]], [3])
+            self.assertEqual(len(h._bands), 5)
+            self.assertEqual(sorted(lb.text for lb in h._labels), ["1", "2", "3", "4", "5"])
+            self.assertTrue(next(lb for lb in h._labels if lb.text == "3").strong)
+            for _f, n, g, _s in rungs:
+                self.assertAlmostEqual(g.boundingBox().yMinimum(), src.yMinimum() - 2.0 * n, places=4)
+            self.plugin.act_up.trigger()
+            self.plugin.act_up.trigger()
+            self.plugin.act_up.trigger()  # 6 floors: the ladder grows to reach it
+            self.assertEqual([r[1] for r in h.ghosts() if r[3]], [6])
+            self.assertEqual(len(h.ghosts()), 6)
+            self.plugin.act_down.trigger()
+            self.plugin.act_down.trigger()
+            self.plugin.act_down.trigger()
+            self.assertEqual(d.btn_hint.text(), "Base hint: 3 fl")
+            d._fill_hint_menu()
+            self.assertIn("Lean: 2.24 m towards SW (207°) per floor", [a.text() for a in d.hint_menu.actions()])
+            self.assertEqual(self.b.getFeature(fid).geometry().boundingBox(), src)  # the building itself never moves
+            self.assertFalse(self.b.isEditable())
+            d._fill_hint_menu()
+            names = [a.text() for a in d.hint_menu.actions()]
+            for label in ("Off: one ghost only", "Up to 3 floors", "Up to 5 floors", "Up to 8 floors"):
+                self.assertIn(label, names)
+            self.plugin.act_hint.trigger()  # off
+            self.assertEqual(h._bands, [])
+            self.assertEqual(h._labels, [])
+            # the lean is kept in the project
+            h.lean = None
+            h.load()
+            self.assertAlmostEqual(h.lean[1], -2.0, places=6)
+        finally:
+            self.b.removeSelection()
+            h.clear_lean()
+            h.set_floors(1)
+            h.set_ladder(ladder_before)
+            h.set_on(False)
+
+    def test_alley_helpers_are_in_the_menus(self):
+        d = self.dock
+        d._fill_imagery_menu()
+        names = [a.text() for a in d.imagery_menu.actions()]
+        self.assertIn("Shadow boost: stronger contrast", names)
+        self.assertIn("Blink compare: top imagery off and on", names)
+        d._fill_earth_menu()
+        self.assertTrue(any(a.text().startswith("Winter imagery, long shadows") for a in d.earth_menu.actions()))
+        self.plugin.act_boost.trigger()
+        self.assertTrue(d.boost.on)
+        self.plugin.act_boost.trigger()
+        self.assertFalse(d.boost.on)
+        self.plugin.act_blink.trigger()  # no imagery in the test project: refused, stays off
+        self.assertFalse(d.blink.on)
+
+    def test_reference_button_hidden_when_switched_off(self):
+        d = self.dock
+        self.assertFalse(d.btn_reference.isHidden())
+        d.settings.reference_allowed = False
+        try:
+            d._apply_reference_allowed()
+            self.assertTrue(d.btn_reference.isHidden())
+        finally:
+            d.settings.reference_allowed = True
+            d._apply_reference_allowed()
+        self.assertFalse(d.btn_reference.isHidden())
+
     def test_imagery_menu_and_next_action(self):
         d = self.dock
         d._fill_imagery_menu()

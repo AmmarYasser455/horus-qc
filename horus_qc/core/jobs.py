@@ -195,6 +195,10 @@ def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, 
     extent = _bbox([g for g in ref.geoms.values() if g is not None and not g.isNull()]) if ref.geoms else QgsRectangle()
     metric = choose_metric_crs(ref.crs, extent, _ctx())
 
+    reference, reference_info = None, {}
+    if not live and b_data is not None and ({"b_ref_missing", "b_ref_split"} & enabled):
+        reference, reference_info = _reference_data(settings, area_geoms, area_crs, b_data, scope)
+
     return Job(
         settings=settings,
         enabled=enabled,
@@ -206,7 +210,45 @@ def build_job(settings, buildings=None, roads=None, grid=None, scope=SCOPE_ALL, 
         grid_geoms=grid_geoms,
         edge_geoms=edges,
         ignored=set(ignored or ()),
+        reference=reference,
+        reference_info=reference_info,
     )
+
+
+REFERENCE_PROPERTY = "horus_qc/reference"  # the reference buildings layer (ui/reference.py)
+
+
+def _reference_data(settings, area_geoms, area_crs, b_data, scope=SCOPE_ALL):
+    """The loaded reference buildings around the checked area: (LayerData, {fid: (source, confidence)})."""
+    layer = next((lyr for lyr in QgsProject.instance().mapLayers().values()
+                  if lyr.customProperty(REFERENCE_PROPERTY, "")), None)
+    if layer is None:
+        return None, {}
+    conf_min = float(getattr(settings, "reference_min_confidence", 0.7))
+    if area_geoms:
+        areas = [transformer(area_crs, layer.crs())(g) for g in area_geoms]
+    elif scope == SCOPE_ALL:  # whole layer: every reference building loaded
+        areas = None
+    else:  # selected buildings: around them
+        valid = [g for f, g in b_data.geoms.items() if f in b_data.scope and g is not None and not g.isNull()]
+        if not valid:
+            return None, {}
+        areas = [transformer(b_data.crs, layer.crs())(QgsGeometry.fromRect(_bbox(valid)))]
+    request = QgsFeatureRequest() if areas is None else QgsFeatureRequest().setFilterRect(_bbox(areas))
+    geoms, info, ref_scope = {}, {}, set()
+    for f in layer.getFeatures(request):
+        if not f.hasGeometry():
+            continue
+        source, conf = f["source"] or "", f["confidence"]
+        conf = None if conf is None or str(conf) == "NULL" else float(conf)
+        if source == "google" and conf is not None and conf < conf_min:
+            continue
+        g = QgsGeometry(f.geometry())
+        geoms[f.id()] = g
+        info[f.id()] = (source, conf)
+        if areas is None or any(a.intersects(safe_point(g)) for a in areas):
+            ref_scope.add(f.id())
+    return LayerData(layer.id(), layer.name(), layer.crs(), geoms, ref_scope), info
 
 
 def live_check(settings, buildings=None, roads=None, grid=None, building_fids=None, road_fids=None, ignored=None,
