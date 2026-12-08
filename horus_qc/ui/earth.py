@@ -9,6 +9,14 @@ point at them:
 * your **layers**: the buildings, roads, grid cells and problems around the map view, so you
   can compare your outlines with Google Earth's imagery. Only what you switch on is written,
   and the file stays in a temporary folder on this computer.
+
+Google Earth stops refreshing a network link for good after one failed read (a file
+being scanned by the antivirus, or replaced at that very moment), until you refresh it
+by hand. So the file opened in Google Earth never changes: it holds one link to
+``sync.kml``, which holds the two links above. Rewriting ``sync.kml`` makes Google Earth
+build fresh links, which heals a stuck one. Horus does that every half minute while the
+map moves. Files that didn't change are never written again, and a light mode reads
+less often for slow computers.
 """
 
 import html
@@ -16,6 +24,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 
 from qgis.PyQt.QtCore import QObject, QTimer, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
@@ -41,21 +50,30 @@ def escape(text):
 
 KML_HEAD = ('<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2" '
             'xmlns:gx="http://www.google.com/kml/ext/2.2">')
-VIEW_REFRESH_S = 0.3  # how often Google Earth reads the camera
-LAYERS_REFRESH_S = 1.5  # and your layers
+SYNC_REFRESH_S = 4  # how often Google Earth looks for fresh links (a tiny file, rarely changed)
+# (camera read every, layers read every, camera kept for, layers written after, features per layer)
+SPEEDS = {
+    "normal": (0.3, 2.0, 2000, 1000, 1500),
+    "light": (1.0, 6.0, 3500, 3000, 400),  # slow computers: Google Earth and QGIS both work less
+}
 LINK_KML = KML_HEAD + """<Document><name>Horus QC</name>
+<NetworkLink><name>Horus QC</name><open>1</open><flyToView>0</flyToView>
+<Link><href>sync.kml</href><refreshMode>onInterval</refreshMode><refreshInterval>%s</refreshInterval></Link></NetworkLink>
+</Document></kml>
+""" % SYNC_REFRESH_S
+SYNC_KML = KML_HEAD + """<Document><name>Horus QC</name><description>%s</description>
 <NetworkLink><name>Horus QC live view</name><flyToView>1</flyToView>
 <Link><href>view.kml</href><refreshMode>onInterval</refreshMode><refreshInterval>%s</refreshInterval></Link></NetworkLink>
 <NetworkLink><name>Horus QC: your layers</name><flyToView>0</flyToView>
 <Link><href>layers.kml</href><refreshMode>onInterval</refreshMode><refreshInterval>%s</refreshInterval></Link></NetworkLink>
 </Document></kml>
-""" % (VIEW_REFRESH_S, LAYERS_REFRESH_S)
+"""
 DOC_KML = KML_HEAD + "<Document>%s</Document></kml>\n"
 LOOK_AT = ("<LookAt>%s<longitude>%.7f</longitude><latitude>%.7f</latitude><altitude>0</altitude>"
            "<heading>%.2f</heading><tilt>0</tilt><range>%.1f</range><altitudeMode>clampToGround</altitudeMode></LookAt>")
 SETTLE_MS = 80  # wait for panning to stop
-HOLD_MS = 1200  # several reads of Google Earth, then let go
-LAYERS_DELAY_MS = 300
+HEAL_S = 30  # while the map moves, fresh links this often
+WATCH_MS = 5000  # is Google Earth still the one with our link?
 FOV = math.radians(60)
 
 HISTORY_AUTO = ""  # Google Earth decides (its own history slider)
@@ -285,16 +303,17 @@ def _selected_kml(err):
     return "<Folder><name>Selected problem</name>%s</Folder>" % "".join(marks)
 
 
-def layers_kml(canvas, show, buildings=None, roads=None, grid=None, grid_id_field="", errors=(), selected=None):
+def layers_kml(canvas, show, buildings=None, roads=None, grid=None, grid_id_field="", errors=(), selected=None,
+               limit=MAX_FEATURES):
     """The KML document body for "your layers": only the kinds in ``show``, around the map view."""
     styles = "".join('<Style id="%s">%s</Style>' % (k, v) for k, v in STYLES.items())
     body = []
     if "grid" in show and grid is not None:
         body.append(_grid_kml(grid, grid_id_field, canvas))
     if "buildings" in show and buildings is not None:
-        body.append(_features_kml(buildings, canvas, "building", "Buildings")[0])
+        body.append(_features_kml(buildings, canvas, "building", "Buildings", limit=limit)[0])
     if "roads" in show and roads is not None:
-        body.append(_features_kml(roads, canvas, "road", "Roads")[0])
+        body.append(_features_kml(roads, canvas, "road", "Roads", limit=limit)[0])
     if "problems" in show:
         body.append(_problems_kml(errors, canvas))
         body.append(_selected_kml(selected))
@@ -353,7 +372,7 @@ class EarthSync(QObject):
     toggled = pyqtSignal(bool)
     message = pyqtSignal(str, int)
 
-    def __init__(self, canvas, folder=None, opener=None, pid_of=earth_pid):
+    def __init__(self, canvas, folder=None, opener=None, pid_of=earth_pid, speed="normal", clock=None):
         super().__init__()
         self.pid_of = pid_of
         self._link_pid = None  # the Google Earth that has our link loaded
@@ -361,23 +380,33 @@ class EarthSync(QObject):
         self.canvas = canvas
         self.folder = folder or os.path.join(tempfile.gettempdir(), "horus_qc_earth_%d" % os.getpid())
         self.opener = opener or (lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
+        self.clock = clock or time.monotonic
         self.on = False
         self.history = HISTORY_AUTO
-        self.layers_source = None  # callable -> KML document body of your layers, or None
+        self.layers_source = None  # callable(limit) -> KML document body of your layers, or None
+        self.speed = speed if speed in SPEEDS else "normal"
+        self.generation = 0  # bumped to give Google Earth fresh links
+        self._healed_at = 0.0
+        self._written = {}  # path -> text last written, so an unchanged file is never written again
         self._opened = False
         self._settle, self._hold, self._layers = QTimer(self), QTimer(self), QTimer(self)
         self._watch = QTimer(self)
-        self._watch.setInterval(2000)  # a Google Earth closed and opened again gets the link again
+        self._watch.setInterval(WATCH_MS)  # a Google Earth closed and opened again gets the link again
         self._watch.timeout.connect(self._check_earth)
-        for t, ms, fn in ((self._settle, SETTLE_MS, self._send), (self._hold, HOLD_MS, self._release),
-                          (self._layers, LAYERS_DELAY_MS, self._write_layers)):
+        for t, fn in ((self._settle, self._send), (self._hold, self._release), (self._layers, self._write_layers)):
             t.setSingleShot(True)
-            t.setInterval(ms)
             t.timeout.connect(fn)
+        self._settle.setInterval(SETTLE_MS)
+        self._apply_speed()
 
+    # ------------------------------------------------------------------ files
     @property
     def link_path(self):
         return os.path.join(self.folder, "Horus_QC_live_view.kml")
+
+    @property
+    def sync_path(self):
+        return os.path.join(self.folder, "sync.kml")
 
     @property
     def view_path(self):
@@ -387,16 +416,51 @@ class EarthSync(QObject):
     def layers_path(self):
         return os.path.join(self.folder, "layers.kml")
 
-    def _write(self, path, text):
+    @property
+    def feature_limit(self):
+        return SPEEDS[self.speed][4]
+
+    def _write(self, path, text, force=False):
+        """Write ``text`` unless the file already holds it. False when Google Earth held the file: try again."""
+        if not force and self._written.get(path) == text and os.path.exists(path):
+            return True
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(text)
         try:
             os.replace(tmp, path)
-            return True
         except OSError:  # Google Earth is reading it this very moment
             return False
+        self._written[path] = text
+        return True
 
+    def _sync_kml(self):
+        view_s, layers_s = SPEEDS[self.speed][:2]
+        return SYNC_KML % ("links %d, %s" % (self.generation, self.speed), view_s, layers_s)
+
+    def heal(self):
+        """Give Google Earth fresh links: a link stuck after a failed read works again within seconds."""
+        self.generation += 1
+        self._healed_at = self.clock()
+        try:
+            return self._write(self.sync_path, self._sync_kml())
+        except OSError:
+            return False
+
+    def _apply_speed(self):
+        _v, _l, hold_ms, layers_ms, _n = SPEEDS[self.speed]
+        self._hold.setInterval(hold_ms)
+        self._layers.setInterval(layers_ms)
+
+    def set_speed(self, speed):
+        """'normal', or 'light' for slow computers (Google Earth reads less often, fewer features are sent)."""
+        self.speed = speed if speed in SPEEDS else "normal"
+        self._apply_speed()
+        if self.on:
+            self.heal()  # new reading intervals reach Google Earth with the fresh links
+            self._layers.start()
+
+    # ------------------------------------------------------------------ on / off
     def set_on(self, on):
         on = bool(on)
         if on == self.on:
@@ -405,6 +469,8 @@ class EarthSync(QObject):
             try:
                 os.makedirs(self.folder, exist_ok=True)
                 self._write(self.link_path, LINK_KML)
+                if not self.heal():
+                    raise OSError("the sync file is busy")
             except OSError as e:
                 self.message.emit("Couldn't start the Google Earth sync: %s" % e, 1)
                 self.toggled.emit(False)
@@ -432,13 +498,14 @@ class EarthSync(QObject):
 
     def refresh_layers(self):
         """Your layers or problems changed: rewrite them shortly (several changes give one write)."""
-        if self.on:
+        if self.on and not self._layers.isActive():
             self._layers.start()
 
     def reopen(self):
         """Open the link in Google Earth again, for example after Google Earth was closed."""
         self._opened = False
         if self.on:
+            self.heal()
             self._open()
         else:
             self.set_on(True)
@@ -475,6 +542,7 @@ class EarthSync(QObject):
         else:
             self.message.emit("No program is set to open KML files. Install Google Earth Pro, then try again.", 1)
 
+    # ------------------------------------------------------------------ the camera
     def _moved(self, *_):
         self._settle.start()
 
@@ -485,9 +553,11 @@ class EarthSync(QObject):
             kml = LOOK_AT % ((history_kml(self.history),) + tuple(camera_for(self.canvas)))
         except Exception:  # nothing sensible to show (no project CRS, off the map)
             return
-        if self._write(self.view_path, DOC_KML % kml):
+        if self._write(self.view_path, DOC_KML % kml, force=True):
             self._hold.start()
             self._layers.start()  # the view moved: send the layers around it
+            if self.clock() - self._healed_at >= HEAL_S:
+                self.heal()
         else:
             self._settle.start()
 
@@ -499,7 +569,7 @@ class EarthSync(QObject):
         body = ""
         if self.on and self.layers_source is not None:
             try:
-                body = self.layers_source() or ""
+                body = self.layers_source(self.feature_limit) or ""
             except Exception as e:  # the camera keeps working without the layers
                 self.message.emit("Couldn't send your layers to Google Earth: %s" % e, 1)
                 body = ""
@@ -511,12 +581,12 @@ class EarthSync(QObject):
 
     def cleanup(self):
         self.set_on(False)
-        for path in (self.view_path, self.link_path, self.layers_path,
-                     self.view_path + ".tmp", self.link_path + ".tmp", self.layers_path + ".tmp"):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        for path in (self.view_path, self.link_path, self.layers_path, self.sync_path):
+            for p in (path, path + ".tmp"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
         try:
             os.rmdir(self.folder)
         except OSError:

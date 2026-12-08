@@ -242,7 +242,9 @@ class UiTest(unittest.TestCase):
         d.cb_grid.setLayer(grids)
         table = lambda: [[d.grids.topLevelItem(i).text(c) for c in range(5)]  # noqa: E731
                          for i in range(d.grids.topLevelItemCount())]
-        self.assertEqual([r[:4] for r in table()], [["7", "640", "0", "640"]])  # grid 8 is three days old
+        self.assertEqual([r[:4] for r in table()], [["7", "640", "0", "640"], ["Total (1)", "640", "0", "640"]])
+        # grid 8 is three days old; the target is the buildings of your grids, no calculator needed
+        self.assertTrue(d.pb_today.format().endswith("/ 640 buildings (your 1 grid)"), d.pb_today.format())
         self.assertRegex(table()[0][4], r"^22 h 5\d min$|^23 h 00 min$")
         self.assertIn("buildings: buildings", d.lbl_grid_fields.text())
         # saved edits inside grid 7 count as edited
@@ -253,7 +255,20 @@ class UiTest(unittest.TestCase):
             g.translate(0.5, 0)
             self.b.changeGeometry(fid, g)
         self.assertTrue(self.b.commitChanges())
-        self.assertEqual([r[:4] for r in table()], [["7", "640", "2", "638"]])
+        self.assertEqual([r[:4] for r in table()], [["7", "640", "2", "638"], ["Total (1)", "640", "2", "638"]])
+        # a second grid handed out: both are added up
+        f = QgsFeature(grids.fields())
+        f.setAttributes([9, now.addSecs(-600), 260])
+        f.setGeometry(QgsGeometry.fromWkt("POLYGON((2000 0, 2100 0, 2100 100, 2000 100, 2000 0))"))
+        grids.dataProvider().addFeatures([f])
+        d.refresh_grids()
+        self.assertEqual(table()[-1][:4], ["Total (2)", "900", "2", "898"])
+        self.assertEqual(d.target(), (900, "2 grids"))
+        d.settings.target_from_grids = False  # the number in Settings instead
+        self.assertEqual(d.target(), (max(1, d.settings.daily_target), ""))
+        d.settings.target_from_grids = True
+        grids.dataProvider().deleteFeatures([f.id() for f in grids.getFeatures() if f["grid_no"] == 9])
+        d.refresh_grids()
         newest = self.dock.store.edits_since(datetime.date.today().isoformat())[:2]  # this test's two saved edits
         self.assertEqual([r[6] for r in newest], ["7", "7"])  # logged with the grid's ID
         # the daily table changes: Horus follows it by itself
@@ -303,7 +318,7 @@ class UiTest(unittest.TestCase):
             d.earth.opener = lambda p: True
             d.btn_earth.setChecked(True)
             layers = lambda: open(d.earth.layers_path, encoding="utf-8").read()  # noqa: E731
-            wait_for(lambda: False, 0.5)
+            wait_for(lambda: False, 1.3)
             kml = layers()
             ET.fromstring(kml.encode("utf-8"))
             for folder in ("<name>Grid</name>", "<name>Buildings (", "<name>Roads (", "<name>Problems ("):
@@ -317,7 +332,7 @@ class UiTest(unittest.TestCase):
             f = QgsFeature(self.b.fields())
             f.setGeometry(QgsGeometry.fromWkt(sq(300, 300, 8)))
             self.b.addFeature(f)
-            wait_for(lambda: False, 0.6)
+            wait_for(lambda: False, 1.3)
             self.assertGreater(layers().count("<Placemark>"), before)
             # switch kinds off from the menu
             d._fill_earth_menu()
@@ -325,7 +340,7 @@ class UiTest(unittest.TestCase):
             self.assertIn("My buildings", labels)
             self.assertIn("Newest imagery", labels)
             d.set_earth_layer("buildings", False)
-            wait_for(lambda: False, 0.5)
+            wait_for(lambda: False, 1.3)
             self.assertNotIn("<name>Buildings (", layers())
             self.assertIn("<name>Roads (", layers())
             # the imagery date, kept for next time
@@ -340,78 +355,131 @@ class UiTest(unittest.TestCase):
                 QSettings().setValue(k, v) if v is not None else QSettings().remove(k)
             d.earth.history = ""
 
-    def test_base_hint_ghost_of_the_selected_building(self):
-        from qgis.core import QgsPointXY
+    def test_hide_marks_sits_next_to_live_and_base_hint_is_gone(self):
+        d = self.dock
+        tab = d.tabs.widget(0)
+        self.assertLess(d.btn_marks.mapTo(tab, d.btn_marks.rect().topLeft()).y(),
+                        d.tree.mapTo(tab, d.tree.rect().topLeft()).y())  # above the list, not in the bottom corner
+        self.assertFalse(hasattr(d, "btn_hint"))
+        self.assertFalse(any("Base hint" in a.text() for a in self.plugin.actions))
 
-        d, h = self.dock, self.dock.basehint
-        canvas = self.iface.mapCanvas()
-        ladder_before = h.ladder
+    def test_a_refused_save_is_explained(self):
+        d = self.dock
+        d.saves.wait_ms = 50
+        self.b.startEditing()
+        f = QgsFeature(self.b.fields())
+        g = QgsGeometry.fromWkt(sq(-195, 2, 10))  # half on top of the "clean" building
+        g.convertToMultiType()
+        f.setGeometry(g)
+        self.b.addFeature(f)
+        edge = QgsFeature(self.b.fields())
+        g = QgsGeometry.fromWkt(sq(-120, 40, 10, 20))  # across the grid cell's edge
+        g.convertToMultiType()
+        edge.setGeometry(g)
+        self.b.addFeature(edge)
+        seen = []
+        d.saves.refused.connect(lambda *a: seen.append(a))
+        self.b.beforeCommitChanges.emit(False)  # QGIS starts saving... and refuses: nothing is committed
+        self.assertTrue(wait_for(lambda: seen, 5))
+        layer, problems, reasons, _errors = seen[0]
+        self.assertIs(layer, self.b)
+        checks = {e.check for e in problems}
+        self.assertIn("b_overlap", checks)
+        self.assertIn("b_crosses_grid", checks)
+        self.assertTrue(all(e.fid < 0 for e in problems))  # only the unsaved buildings
+        self.assertTrue({e.check for e in d.errors} >= checks)  # now on the Check tab
+        self.assertEqual(d.tabs.currentIndex(), 0)
+        text = d.refused_text(self.b, problems, reasons)
+        self.assertIn("wasn't saved", text)
+        self.assertIn("overlapping buildings", text)
+        self.assertIn("building crosses grid edge", text)
+        self.assertTrue(self.b.isEditable() and self.b.isModified())  # Horus never touches the edits
+        # a save that goes through says nothing
+        seen.clear()
+        self.b.beforeCommitChanges.emit(False)
+        self.b.afterCommitChanges.emit()  # (signals only: the shared test log stays clean)
+        wait_for(lambda: False, 0.3)
+        self.assertEqual(seen, [])
+        self.b.rollBack()
+
+    def test_qgis_reasons_in_plain_words(self):
+        from horus_qc.ui.saveguard import plain_reasons
+
+        said = ["ERROR: 1 feature(s) not added.", "Provider errors:",
+                "  PostGIS error while adding features: ERROR:  new row violates check constraint \"no_overlap\""]
+        meanings = [m for m, _t in plain_reasons(said)]
+        self.assertTrue(meanings[0].startswith("A rule of the table refused the edit"))
+        self.assertIn("New buildings were refused by the table.", meanings)
+        lost = plain_reasons(["ERROR: 1 feature(s) not removed.", "server closed the connection unexpectedly"])
+        self.assertIn("connection to the database was lost", lost[0][0])
+        self.assertEqual(plain_reasons([]), [])
+
+    def test_unsaved_for_long_gets_a_reminder(self):
+        d = self.dock
+        self.b.startEditing()
+        fid = fid_of(self.b, "clean")
+        g = QgsGeometry(self.b.getFeature(fid).geometry())
+        g.translate(0.5, 0)
+        self.b.changeGeometry(fid, g)
+        d._update_unsaved()
+        self.assertTrue(d.lbl_unsaved.isHidden())
+        d.saves._first_edit[self.b.id()] -= datetime.timedelta(minutes=20)
+        d._update_unsaved()
+        self.assertFalse(d.lbl_unsaved.isHidden())
+        self.assertIn("1 unsaved building edit for 20 min", d.lbl_unsaved.text())
+        self.b.rollBack()
+        d._update_unsaved()
+        self.assertTrue(d.lbl_unsaved.isHidden())
+
+    def test_log_in_a_folder_follows_you_to_another_computer(self):
+        from horus_qc.core.settings import LOG_FILE, count_since
+        from horus_qc.core.store import LocalStore, default_path, log_file_in
+        from qgis.PyQt.QtCore import QSettings
+
+        d = self.dock
+        folder = tempfile.mkdtemp()
+        here = d.store.path
         try:
-            h.set_ladder(0)  # one ghost first
-            h.clear_lean()
-            before = canvas.mapTool()
-            d.btn_hint.click()  # no lean yet: picking starts
-            self.assertIsNotNone(h._picker)
-            self.assertIs(canvas.mapTool(), h._picker)
-            self.assertFalse(d.btn_hint.isChecked())
-            h.floors_asker = lambda: 2  # the reference building has 2 floors
-            h._picked(QgsPointXY(100, 100), QgsPointXY(98, 96))  # roof corner, then base corner
-            self.assertIs(canvas.mapTool(), before)  # your tool is back
-            self.assertAlmostEqual(h.lean[0], -1.0, places=6)
-            self.assertAlmostEqual(h.lean[1], -2.0, places=6)
-            self.assertTrue(d.btn_hint.isChecked())
-            self.assertEqual(h.ghosts(), [])  # nothing selected
-            fid = fid_of(self.b, "clean")
-            self.b.selectByIds([fid])
-            (gfid, n, ghost, strong), = h.ghosts()
-            self.assertEqual((gfid, n, strong), (fid, 1, True))
-            self.assertEqual(len(h._bands), 1)
-            src = self.b.getFeature(fid).geometry().boundingBox()
-            self.assertAlmostEqual(ghost.boundingBox().xMinimum(), src.xMinimum() - 1.0, places=4)
-            self.plugin.act_up.trigger()
-            self.plugin.act_up.trigger()  # 3 floors
-            self.assertEqual(h.floors, 3)
-            self.assertAlmostEqual(h.ghosts()[0][2].boundingBox().yMinimum(), src.yMinimum() - 6.0, places=4)
-            # the floor ladder: every floor at once, numbered, the chosen one highlighted
-            h.set_ladder(5)
-            rungs = h.ghosts()
-            self.assertEqual([r[1] for r in rungs], [1, 2, 3, 4, 5])
-            self.assertEqual([r[1] for r in rungs if r[3]], [3])
-            self.assertEqual(len(h._bands), 5)
-            self.assertEqual(sorted(lb.text for lb in h._labels), ["1", "2", "3", "4", "5"])
-            self.assertTrue(next(lb for lb in h._labels if lb.text == "3").strong)
-            for _f, n, g, _s in rungs:
-                self.assertAlmostEqual(g.boundingBox().yMinimum(), src.yMinimum() - 2.0 * n, places=4)
-            self.plugin.act_up.trigger()
-            self.plugin.act_up.trigger()
-            self.plugin.act_up.trigger()  # 6 floors: the ladder grows to reach it
-            self.assertEqual([r[1] for r in h.ghosts() if r[3]], [6])
-            self.assertEqual(len(h.ghosts()), 6)
-            self.plugin.act_down.trigger()
-            self.plugin.act_down.trigger()
-            self.plugin.act_down.trigger()
-            self.assertEqual(d.btn_hint.text(), "Base hint: 3 fl")
-            d._fill_hint_menu()
-            self.assertIn("Lean: 2.24 m towards SW (207°) per floor", [a.text() for a in d.hint_menu.actions()])
-            self.assertEqual(self.b.getFeature(fid).geometry().boundingBox(), src)  # the building itself never moves
-            self.assertFalse(self.b.isEditable())
-            d._fill_hint_menu()
-            names = [a.text() for a in d.hint_menu.actions()]
-            for label in ("Off: one ghost only", "Up to 3 floors", "Up to 5 floors", "Up to 8 floors"):
-                self.assertIn(label, names)
-            self.plugin.act_hint.trigger()  # off
-            self.assertEqual(h._bands, [])
-            self.assertEqual(h._labels, [])
-            # the lean is kept in the project
-            h.lean = None
-            h.load()
-            self.assertAlmostEqual(h.lean[1], -2.0, places=6)
+            d.store.log_edits([("2026-12-01 09:00:00", "me", "L", "building", "b", "pk:1", "added", "7")])
+            path = log_file_in(folder, "Ammar Y")
+            self.assertEqual(os.path.basename(path), "horus_log_Ammar_Y.sqlite")
+            self.assertTrue(d.use_log_file(path))
+            self.assertEqual(d.store.path, path)
+            self.assertEqual(QSettings().value(LOG_FILE), path)
+            self.assertTrue(d.store.edits_since("2026-12-01 00:00:00"))  # this computer's log came along
+            d.settings.daily_target = 345
+            d.settings.save()  # settings are written into the log file too
+            started = count_since(d.store)
+            # "another computer": a fresh profile pointing at the same file
+            other = LocalStore(path)
+            self.assertIn('"daily_target": 345', other.meta("settings"))
+            self.assertEqual(other.meta("count_since"), started)
+            other.close()
+            # back to this computer: nothing is lost
+            self.assertTrue(d.use_log_file(""))
+            self.assertEqual(d.store.path, default_path())
+            self.assertTrue(d.store.edits_since("2026-12-01 00:00:00"))
+            self.assertEqual(QSettings().value(LOG_FILE), "")
         finally:
-            self.b.removeSelection()
-            h.clear_lean()
-            h.set_floors(1)
-            h.set_ladder(ladder_before)
-            h.set_on(False)
+            d.use_log_file("")
+            QSettings().remove(LOG_FILE)
+            self.assertEqual(d.store.path, here)
+
+    def test_settings_show_the_grid_fields_found(self):
+        from horus_qc.ui.settings_dialog import SettingsDialog
+        from qgis.core import QgsVectorLayer
+
+        grids = QgsVectorLayer("Polygon?crs=EPSG:32636&field=grid_no:integer&field=assigned:datetime"
+                               "&field=buildings:integer", "today grids", "memory")
+        QgsProject.instance().addMapLayer(grids)
+        self.dock.cb_grid.setLayer(grids)
+        for name in ("grid_id_field", "grid_date_field", "grid_count_field"):
+            setattr(self.dock.settings, name, "")
+        dlg = SettingsDialog(self.dock)
+        self.assertEqual((dlg.cb_id.currentField(), dlg.cb_date.currentField(), dlg.cb_count.currentField()),
+                         ("grid_no", "assigned", "buildings"))  # filled in, nothing to choose
+        self.assertEqual(self.dock.settings.grid_id_field, "")  # and not frozen: a new table is read again
+        dlg.close()
 
     def test_alley_helpers_are_in_the_menus(self):
         d = self.dock

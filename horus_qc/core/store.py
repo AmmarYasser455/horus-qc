@@ -1,6 +1,7 @@
 """Private edit log: saved edits to buildings and roads, and finished grids.
 
-Lives in the QGIS user profile on this computer. Counts run from the moment you last
+Lives in the QGIS user profile on this computer, or in a folder you choose (a USB stick
+or a shared drive) so your count follows you to another computer. Counts run from the moment you last
 pressed *Start new count* (a time, not a day), so night work isn't cut at midnight. Horus never adds fields to a layer
 and never saves edits by itself, so a shared database is left alone. The file holds no
 geometry, no coordinates and no connection details: layers are stored as a hash
@@ -9,6 +10,7 @@ of where they come from, features by their primary key and grid cells by their l
 
 import hashlib
 import os
+import re
 import sqlite3
 
 from qgis.core import QgsApplication, QgsDataSourceUri, QgsFeatureRequest, QgsProviderRegistry
@@ -25,6 +27,7 @@ CREATE TABLE IF NOT EXISTS edits (time TEXT, day TEXT, editor TEXT, layer TEXT, 
 CREATE INDEX IF NOT EXISTS edits_day ON edits (day);
 CREATE INDEX IF NOT EXISTS edits_time ON edits (time);
 CREATE TABLE IF NOT EXISTS grids (day TEXT, layer TEXT, cell TEXT, PRIMARY KEY (layer, cell));
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 # grids.day holds when a grid was marked done ('YYYY-MM-DD HH:MM:SS'); up to 2.0 it held the date only
 _GRID_TIMES = "UPDATE grids SET day = day || ' 00:00:00' WHERE length(day) = 10;"
@@ -39,6 +42,12 @@ DROP TABLE work;
 def default_path():
     return os.environ.get("HORUS_QC_STORE") or os.path.join(
         QgsApplication.qgisSettingsDirPath(), "horus_qc", "review.sqlite")  # 1.x name: the log carries over
+
+
+def log_file_in(folder, editor):
+    """Your log file in a chosen folder: one file per editor, so a team can share one folder."""
+    safe = re.sub(r"[^\w.-]+", "_", (editor or "editor").strip(), flags=re.UNICODE).strip("._") or "editor"
+    return os.path.join(folder, "horus_log_%s.sqlite" % safe)
 
 
 def layer_identity(layer):
@@ -85,7 +94,8 @@ def _no_geometry():
 
 
 class LocalStore:
-    def __init__(self, path=None):
+    def __init__(self, path=None, strict=False):
+        """``strict``: raise when the file can't be opened instead of keeping the log in memory."""
         self.error = ""
         self.persistent = True
         path = path or default_path()
@@ -93,6 +103,8 @@ class LocalStore:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             self.db = self._open(path)
         except (OSError, sqlite3.Error) as e:
+            if strict:
+                raise
             self.error, self.persistent = str(e), False
             self.db = self._open(":memory:")
         self.path = path
@@ -108,6 +120,40 @@ class LocalStore:
 
     def close(self):
         self.db.close()
+
+    # ---------------------------------------------------------- carried with the log
+    def meta(self, key, default=""):
+        rows = self._rows("SELECT value FROM meta WHERE key=?", (key,))
+        return rows[0][0] if rows and rows[0][0] is not None else default
+
+    def set_meta(self, key, value):
+        try:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, value))
+        except sqlite3.Error:  # a lost drive must not interrupt editing
+            pass
+
+    def merge_from(self, path):
+        """Add the edits and finished grids of the log at ``path`` that this one doesn't have yet.
+
+        Safe to repeat: a row already here is never added twice. Returns the number of edits added.
+        """
+        if not path or not os.path.exists(path) or os.path.abspath(path) == os.path.abspath(self.path):
+            return 0
+        before = self.db.execute("SELECT COUNT(*) FROM edits").fetchone()[0]
+        self.db.execute("ATTACH DATABASE ? AS other", (path,))
+        try:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO edits SELECT o.* FROM other.edits o WHERE NOT EXISTS (SELECT 1 FROM edits e "
+                "WHERE e.time=o.time AND e.layer=o.layer AND e.feat=o.feat AND e.action=o.action AND e.kind=o.kind)")
+            self.db.execute("INSERT OR IGNORE INTO grids SELECT * FROM other.grids")
+            self.db.execute("COMMIT")
+        except sqlite3.Error:
+            self.db.execute("ROLLBACK")
+            raise
+        finally:
+            self.db.execute("DETACH DATABASE other")
+        return self.db.execute("SELECT COUNT(*) FROM edits").fetchone()[0] - before
 
     def _rows(self, sql, args=()):
         try:

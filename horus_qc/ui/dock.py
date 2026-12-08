@@ -47,21 +47,23 @@ from qgis.gui import QgsMapLayerComboBox
 from ..compat import GEOM_LINE, GEOM_POLYGON, MSG_CRITICAL, MSG_INFO, MSG_SUCCESS, MSG_WARNING, QAction, layer_filter
 from ..core.catalog import CHECKS, CRITICAL, HIGH, LIVE_CHECKS, LOW, MEDIUM, SEVERITY_COLORS, SEVERITY_RANK
 from ..core.engine import Cancelled, run_job
-from ..core.grids import count_buildings, detect_fields, my_cells, time_left_text
+from ..core.grids import count_buildings, counted_cells, detect_fields, my_cells, time_left_text
 from ..core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED, SCOPE_SELECTED, ScopeError, build_job
 from ..core.settings import (
-    QcSettings, count_since, earth_history, earth_layers, marks_shown, set_earth_history, set_earth_layers,
-    set_marks_shown, start_new_count,
+    LOG_FILE, QcSettings, count_since, earth_history, earth_layers, earth_speed, marks_shown, set_earth_history,
+    set_earth_layers, set_earth_speed, set_marks_shown, start_new_count,
 )
-from ..core.store import ADDED, BUILDING, CHANGED, DELETED, ROAD, LocalStore, keys_for, layer_identity
+from ..core.store import (
+    ADDED, BUILDING, CHANGED, DELETED, ROAD, LocalStore, default_path, keys_for, layer_identity, log_file_in,
+)
 from ..core.worklog import WorkTracker, now_text
 from .alleys import Blink, ShadowBoost, restore_left_boosts
 from .reference import ReferenceBuildings, reference_layer
 from ..core.settings import reference_allowed
-from .basehint import LADDER_CHOICES, MAX_FLOORS, BaseHint
-from .earth import HISTORY_AUTO, HISTORY_NEWEST, EarthSync, layers_kml, winter_date
+from .earth import HISTORY_AUTO, HISTORY_NEWEST, MAX_FEATURES, EarthSync, layers_kml, winter_date
 from .imagery import ESRI, Imagery, sources
 from .live import LiveChecker
+from .saveguard import NUDGE_MINUTES, SaveWatch, unsaved_count
 from .markers import ErrorMarks, Highlighter, problems_layer, remove_old_error_layer, zoom_to
 
 PROJECT_SCOPE = "horus_qc"
@@ -126,7 +128,7 @@ class HorusDock(QDockWidget):
         self.area_checked = False  # the list holds a full check, not only live results
         self._grid_watch = None
         self._closed = False
-        self.store = LocalStore()
+        self.store, store_problem = self._open_store()
         self.work = WorkTracker(self.store, lambda: self.settings.editor, lambda: self.grid_fields()[0])
         self.cells = []  # [(GridCell, geometry in grid CRS)] shown in "Your grids"
         self._grid_wiring = []
@@ -137,19 +139,20 @@ class HorusDock(QDockWidget):
         self._clock = QTimer(self)
         self._clock.setInterval(60000)  # time left, and grids whose date passed
         self._clock.timeout.connect(self.refresh_grids)
+        self._clock.timeout.connect(self._update_unsaved)
         self._clock.start()
         self.marks = ErrorMarks(self.canvas)
         self.marks.set_visible(marks_shown())
         self.hl = Highlighter(self.canvas)
-        self.basehint = BaseHint(self.canvas, lambda: self.cb_buildings.currentLayer())
         self.boost = ShadowBoost()
         self.reference = ReferenceBuildings(lambda: self.settings)
         self.blink = Blink()
-        self.earth = EarthSync(self.canvas)
+        self.earth = EarthSync(self.canvas, speed=earth_speed())
         self.earth.history = earth_history()
         self.earth.layers_source = self._earth_layers
         self.imagery = Imagery()
         self.live = LiveChecker(iface, lambda: self.settings, self.ignored_keys, self._live_area)
+        self.saves = SaveWatch(lambda: self.settings, self.ignored_keys, self._live_area)
 
         root = QWidget()
         lay = QVBoxLayout(root)
@@ -175,14 +178,6 @@ class HorusDock(QDockWidget):
         self.imagery_menu = QMenu(self.btn_imagery)
         self.imagery_menu.aboutToShow.connect(self._fill_imagery_menu)
         self.btn_imagery.setMenu(self.imagery_menu)
-        self.btn_hint = QToolButton()
-        self.btn_hint.setText("Base hint")
-        self.btn_hint.setCheckable(True)
-        self.btn_hint.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.hint_menu = QMenu(self.btn_hint)
-        self.hint_menu.aboutToShow.connect(self._fill_hint_menu)
-        self.btn_hint.setMenu(self.hint_menu)
-        self.btn_hint.toggled.connect(self.set_hint)
         self.btn_settings = QToolButton()
         self.btn_settings.setText("⚙ Settings")
         self.btn_settings.clicked.connect(self.open_settings)
@@ -190,7 +185,6 @@ class HorusDock(QDockWidget):
         top.addStretch(1)
         top.addWidget(self.btn_imagery)
         top.addWidget(self.btn_earth)
-        top.addWidget(self.btn_hint)
         top.addWidget(self.btn_settings)
         lay.addLayout(top)
 
@@ -200,20 +194,18 @@ class HorusDock(QDockWidget):
         lay.addWidget(self.tabs, 1)
         self.setWidget(root)
 
-        self.basehint.message.connect(lambda text, lvl: self.push(text, lvl, 6))
         self.blink.message.connect(lambda text, lvl: self.push(text, lvl, 6))
         self.reference.message.connect(lambda text, lvl: self.push(text, lvl, 8))
         self.reference.changed.connect(self._on_reference)
         self.reference.busy.connect(self._on_reference_busy)
         self._on_reference(reference_layer() is not None)
         self._apply_reference_allowed()
-        self.basehint.changed.connect(self._on_hint_changed)
-        self._on_hint_changed()
         self.earth.toggled.connect(self._on_earth)
         self.earth.message.connect(lambda text, lvl: self.push(text, lvl, 8))
         self.imagery.changed.connect(self._on_imagery)
         self.imagery.message.connect(lambda text, lvl: self.push(text, lvl, 4))
         self.live.updated.connect(self.merge_live)
+        self.saves.refused.connect(self._on_save_refused)
         self.work.saved.connect(self.refresh)
         QgsProject.instance().cleared.connect(self._on_project_cleared)
         QgsProject.instance().readProject.connect(self._on_read_project)
@@ -223,13 +215,88 @@ class HorusDock(QDockWidget):
         self._autodetect_layers()
         self._layers_changed()
         self._on_imagery(self.imagery.current())
-        if not self.store.persistent:
+        if store_problem:
+            self.push(store_problem, 1, 12)
+        elif not self.store.persistent:
             self.push("The edit log can't be saved on this computer and lasts until QGIS closes: %s"
                       % self.store.error, 1, 10)
 
     # ================================================================ helpers
     def push(self, text, level=0, duration=5):
         self.iface.messageBar().pushMessage("Horus QC", text, LEVELS.get(level, MSG_INFO), duration)
+
+    # ---------------------------------------------------------------- where the log lives
+    def log_file(self):
+        """Your log in a folder you chose (or your organisation set with HORUS_QC_LOG_FOLDER); '' = this computer."""
+        from qgis.PyQt.QtCore import QSettings
+
+        chosen = str(QSettings().value(LOG_FILE, "") or "")
+        if chosen:
+            return chosen
+        folder = os.environ.get("HORUS_QC_LOG_FOLDER", "").strip()
+        return log_file_in(folder, self.settings.editor) if folder else ""
+
+    def _open_store(self):
+        """(store, problem): your log file in its folder, with what this computer logged added to it."""
+        path = self.log_file()
+        if path:
+            try:
+                if not os.path.isdir(os.path.dirname(path)):
+                    raise OSError("the folder isn't there")
+                store = LocalStore(path, strict=True)
+            except Exception as e:
+                problem = ("Your log folder can't be reached (%s): %s. Edits are logged on this computer for now "
+                           "and are added to your log file the next time QGIS starts with the folder there."
+                           % (os.path.dirname(path), e))
+                store = LocalStore()
+                self._attach_settings(store, adopt=False)
+                return store, problem
+            problem = ""
+            try:
+                store.merge_from(default_path())  # edits logged here while the folder was away
+            except Exception as e:  # nothing is lost: they stay on this computer and are added next time
+                problem = "Couldn't add the edits logged on this computer to your log file yet: %s" % e
+            self._attach_settings(store, adopt=True)
+            return store, problem
+        store = LocalStore()
+        self._attach_settings(store, adopt=False)
+        return store, ""
+
+    def _attach_settings(self, store, adopt):
+        """Your settings and count start go with the log file: from it when it came from another computer."""
+        if adopt and QcSettings.adopt_from(store):
+            self.settings = QcSettings.load()
+        self.settings.store = store
+        if not store.meta("settings"):
+            self.settings.save()
+        count_since(store)
+
+    def use_log_file(self, path):
+        """Keep the log in ``path`` ('' = this computer). Nothing is lost: both logs are added together.
+
+        A log file that already holds a count (from another computer) brings its settings and count start.
+        """
+        from qgis.PyQt.QtCore import QSettings
+
+        target = path or default_path()
+        if os.path.abspath(target) == os.path.abspath(self.store.path):
+            return True
+        try:
+            new = LocalStore(target, strict=True)
+            continued = bool(new.meta("settings"))
+            new.merge_from(self.store.path)
+        except Exception as e:
+            self.push("Couldn't use %s: %s" % (target, e), 2, 8)
+            return False
+        old = self.store
+        self.store = self.work.store = new
+        self._attach_settings(new, adopt=continued)
+        QSettings().setValue(LOG_FILE, path or "")
+        old.close()
+        self.refresh()
+        self.push("Your edit log is now in %s%s." % (
+            target, ": your count continues from there" if continued and path else ""), 3, 8)
+        return True
 
     def buildings(self):
         return self.cb_buildings.currentLayer()
@@ -334,7 +401,22 @@ class HorusDock(QDockWidget):
                                  "list below updates by itself. No need to press Check.")
         self.chk_live.setChecked(self.settings.live_check)
         self.chk_live.toggled.connect(self.set_live)
-        lay.addWidget(self.chk_live)
+        self.btn_marks = QPushButton()
+        self.btn_marks.setCheckable(True)
+        self.btn_marks.setToolTip("Hide or show the problem dots on the map, to see the imagery underneath. "
+                                  "The list keeps working: click a problem to see it.")
+        self.btn_marks.setChecked(not self.marks.visible)
+        self._label_marks_button()
+        self.btn_marks.toggled.connect(lambda hidden: self.set_marks_visible(not hidden))
+        live_row = QHBoxLayout()
+        live_row.addWidget(self.chk_live, 1)
+        live_row.addWidget(self.btn_marks)
+        lay.addLayout(live_row)
+        self.lbl_unsaved = QLabel()
+        self.lbl_unsaved.setWordWrap(True)
+        self.lbl_unsaved.setStyleSheet("color: #b35c00;")
+        self.lbl_unsaved.setVisible(False)
+        lay.addWidget(self.lbl_unsaved)
         ref_row = QHBoxLayout()
         self.btn_reference = QPushButton("Reference buildings")
         self.btn_reference.setCheckable(True)
@@ -378,17 +460,9 @@ class HorusDock(QDockWidget):
         lay.addWidget(self.guide)
 
         bottom = QHBoxLayout()
-        self.btn_marks = QPushButton()
-        self.btn_marks.setCheckable(True)
-        self.btn_marks.setToolTip("Hide or show the problem dots on the map, to see the imagery underneath. "
-                                  "The list keeps working: click a problem to see it.")
-        self.btn_marks.setChecked(not self.marks.visible)
-        self._label_marks_button()
-        self.btn_marks.toggled.connect(lambda hidden: self.set_marks_visible(not hidden))
         self.btn_export = QPushButton("Export the list…")
         self.btn_export.setFlat(True)
         self.btn_export.clicked.connect(self.export_errors)
-        bottom.addWidget(self.btn_marks)
         bottom.addStretch(1)
         bottom.addWidget(self.btn_export)
         lay.addLayout(bottom)
@@ -427,8 +501,7 @@ class HorusDock(QDockWidget):
         if self._grid_watch is not None:
             self._grid_watch.selectionChanged.connect(self._grid_selection_changed)
         self.live.watch(self.buildings(), self.roads(), self.grid())
-        self.basehint.watch(self.buildings())
-        self.basehint.redraw()
+        self.saves.watch(self.buildings(), self.roads(), self.grid())
         self.work.watch(self.buildings(), self.roads(), self.grid())
         self._watch_grid_counts()
         self.refresh()
@@ -541,6 +614,65 @@ class HorusDock(QDockWidget):
         lines = ["%s (#%s)" % (CHECKS[e.check].title, e.fid) for e in new[:3]]
         more = " (+%d more)" % (len(new) - 3) if len(new) > 3 else ""
         self.push("New problem: " + " · ".join(lines) + more, 1, 6)
+
+    # ---------------------------------------------------------------- a refused save
+    def _update_unsaved(self):
+        """A reminder when buildings wait unsaved for long: the longer they wait, the likelier a save is refused."""
+        layer = self.buildings()
+        minutes = self.saves.unsaved_minutes(layer)
+        show = minutes >= NUDGE_MINUTES
+        if show:
+            n = unsaved_count(layer)
+            self.lbl_unsaved.setText("⚠ %d unsaved building edit%s for %d min. Save now and then: edits left unsaved "
+                                     "for long are the ones a database refuses." % (n, "" if n == 1 else "s", minutes))
+        self.lbl_unsaved.setVisible(show)
+
+    def _on_save_refused(self, layer, problems, reasons, qgis_errors):
+        """QGIS didn't save: say why, and list what Horus found in the unsaved buildings."""
+        if problems:
+            self.merge_live({}, problems, {})
+            self.tabs.setCurrentIndex(0)
+            first = next((i for i in self.order if any(k in self.errors[i].keys for k in problems[0].keys)), None)
+            if first is not None:
+                self._select(first)
+        text = self.refused_text(layer, problems, reasons)
+        self.last_refusal = (text, qgis_errors)
+        widget = self.iface.messageBar().createMessage("Horus QC", text.split("\n")[0])
+        button = QPushButton("Why?")
+        button.clicked.connect(lambda *_: self.show_refusal())
+        widget.layout().addWidget(button)
+        self.iface.messageBar().pushWidget(widget, MSG_WARNING, 20)
+
+    def refused_text(self, layer, problems, reasons):
+        name = layer.name() if layer is not None else "The layer"
+        lines = ["%s wasn't saved: your edits are still there, unsaved." % name]
+        if problems:
+            by_check = {}
+            for e in problems:
+                by_check.setdefault(e.check, []).append(e)
+            parts = ["%d × %s (%s)" % (len(errs), CHECKS[c].title.lower(),
+                                         ", ".join("#%s" % e.fid for e in errs[:4]) + (" …" if len(errs) > 4 else ""))
+                     for c, errs in sorted(by_check.items(), key=lambda kv: SEVERITY_RANK[CHECKS[kv[0]].severity])]
+            lines.append("Horus found in the unsaved buildings: " + "; ".join(parts) + ". They are on the Check tab: "
+                         "fix them and save again.")
+        for meaning, todo in reasons:
+            lines.append(meaning + (" " + todo if todo else ""))
+        if not problems and not reasons:
+            lines.append("QGIS gave no reason. If its geometry checks are on for this layer, open View › Panels › "
+                         "Geometry Validation to see them.")
+        return "\n".join(lines)
+
+    def show_refusal(self):
+        text, qgis_errors = getattr(self, "last_refusal", ("", []))
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Why wasn't it saved?")
+        box.setText(text.replace("\n", "\n\n"))
+        if qgis_errors:
+            box.setDetailedText("What QGIS said:\n" + "\n".join(qgis_errors))
+        from ..compat import exec_dialog
+
+        exec_dialog(box)
 
     # ---------------------------------------------------------------- run
     def _run_clicked(self):
@@ -845,7 +977,7 @@ class HorusDock(QDockWidget):
         lay.addWidget(self.lbl_grid_fields)
 
         note = QLabel("Only saved edits count, so undone or discarded work never does. The log stays in a private "
-                      "file on this computer.")
+                      "file on this computer, or in the folder you chose in ⚙ Settings.")
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
         lay.addWidget(note)
@@ -905,74 +1037,14 @@ class HorusDock(QDockWidget):
             "2. Give it a name and paste the tile URL your team uses, then OK.\n\n"
             "It then appears in this menu. Use imagery under the terms your organisation has with its provider.")
 
-    # ---------------------------------------------------------------- base hint
-    def set_hint(self, on):
-        """Show the base ghost of selected buildings; the first time, pick the lean."""
-        if on and self.basehint.lean is None:
-            self.pick_lean()
-            return
-        self.basehint.set_on(on)
-
-    def pick_lean(self):
-        if self.buildings() is None:
-            self.push("Choose your buildings layer on the Check tab first.", 1)
-            self._on_hint_changed()
-            return
-        self.basehint.start_pick(self._ask_floors)
-        self._on_hint_changed()
-
-    def _ask_floors(self):
-        from qgis.PyQt.QtWidgets import QInputDialog
-
-        floors, ok = QInputDialog.getInt(self, "Base hint", "How many floors does this building have?", 1, 1, MAX_FLOORS)
-        return floors if ok else None
-
-    def hint_floors(self, delta):
-        self.basehint.set_floors(self.basehint.floors + delta)
-        if not self.basehint.on:
-            self.basehint.set_on(True)
-        self.push("Base hint: %d floor%s" % (self.basehint.floors, "" if self.basehint.floors == 1 else "s"), 0, 2)
-
-    def _on_hint_changed(self):
-        h = self.basehint
-        self.btn_hint.blockSignals(True)
-        self.btn_hint.setChecked(h.on and h.lean is not None)
-        self.btn_hint.blockSignals(False)
-        self.btn_hint.setText("Base hint: %d fl" % h.floors if h.on and h.lean is not None else "Base hint")
-        self.btn_hint.setToolTip("A dashed ghost of the selected building, shifted from its roof to where its base "
-                                 "should be. Lean: %s. Horus never moves a building: the ghost is a guide." % h.lean_text())
-
-    def _fill_hint_menu(self):
-        menu, h = self.hint_menu, self.basehint
-        menu.clear()
-        info = menu.addAction("Lean: %s" % h.lean_text())
-        info.setEnabled(False)
-        menu.addAction("Pick the lean…" if h.lean is None else "Pick the lean again…").triggered.connect(
-            lambda *_: self.pick_lean())
-        menu.addSection("Floor ladder: every floor at once, numbered")
-        for n, label in [(0, "Off: one ghost only")] + [(k, "Up to %d floors" % k) for k in LADDER_CHOICES]:
-            act = menu.addAction(label)
-            act.setCheckable(True)
-            act.setChecked(h.ladder == n)
-            act.setEnabled(h.lean is not None)
-            act.triggered.connect(lambda _c=False, k=n: (self.basehint.set_ladder(k), self.basehint.set_on(True)))
-        menu.addSection("Highlighted floor" if h.ladder else "Floors of the selected building")
-        for n in range(1, 9):
-            act = menu.addAction("%d floor%s" % (n, "" if n == 1 else "s"))
-            act.setCheckable(True)
-            act.setChecked(h.floors == n)
-            act.setEnabled(h.lean is not None)
-            act.triggered.connect(lambda _c=False, k=n: (self.basehint.set_floors(k), self.basehint.set_on(True)))
-        menu.addSeparator()
-        clear = menu.addAction("Forget the lean")
-        clear.setEnabled(h.lean is not None)
-        clear.triggered.connect(lambda *_: h.clear_lean())
-
     # ---------------------------------------------------------------- google earth
-    def _earth_layers(self):
+    def _earth_layers(self, limit=MAX_FEATURES):
+        shown = earth_layers()
+        if not shown:
+            return ""
         _i, err = self.selected_error()
-        return layers_kml(self.canvas, earth_layers(), self.buildings(), self.roads(), self.grid(),
-                          self.grid_fields()[0], self.errors, err)
+        return layers_kml(self.canvas, shown, self.buildings(), self.roads(), self.grid(),
+                          self.grid_fields()[0], self.errors, err, limit=limit)
 
     def _fill_earth_menu(self):
         menu, shown = self.earth_menu, earth_layers()
@@ -1001,7 +1073,19 @@ class HorusDock(QDockWidget):
         menu.addAction("Winter imagery, long shadows (nearest to %s)" % winter).triggered.connect(
             lambda *_: self.set_earth_history(winter))
         menu.addSeparator()
+        light = menu.addAction("Light mode for a slow computer")
+        light.setCheckable(True)
+        light.setChecked(self.earth.speed == "light")
+        light.setToolTip("Google Earth reads the map every second instead of 3 times a second, and fewer buildings "
+                         "and roads are sent. QGIS and Google Earth both stay quicker.")
+        light.toggled.connect(self.set_earth_light)
         menu.addAction("Reopen Google Earth").triggered.connect(lambda *_: self.earth.reopen())
+
+    def set_earth_light(self, on):
+        speed = "light" if on else "normal"
+        set_earth_speed(speed)
+        self.earth.set_speed(speed)
+        self.push("Google Earth: light mode on, for a slow computer." if on else "Google Earth: normal speed.", 0, 3)
 
     def set_earth_layer(self, kind, on):
         shown = earth_layers()
@@ -1085,25 +1169,43 @@ class HorusDock(QDockWidget):
     def refresh(self, *_):
         """Update every label from the current state."""
         self.lbl_area.setText(self._area_text())
-        since = count_since()
+        since = count_since(self.store)
         when = _since_text(since)
         self.grp_count.setTitle("Since %s" % when)
         self.lbl_log_title.setText("<b>Saved edits since %s</b>" % html.escape(when))
+        self.btn_grid.setEnabled(self.grid() is not None)
+        self._fill_log(since)
+        self.refresh_grids()  # also updates the count: the target can come from your grids
+        self._update_unsaved()
+
+    def target(self):
+        """(number of buildings to reach, where it comes from): your grids added up, else the number in Settings."""
+        if self.settings.target_from_grids:
+            now = datetime.datetime.now()
+            since = datetime.datetime.strptime(count_since(self.store), "%Y-%m-%d %H:%M:%S")
+            cells = counted_cells(self.cells, now, since)
+            if cells:
+                return sum(c.buildings for c in cells), "%d grid%s" % (len(cells), "" if len(cells) == 1 else "s")
+        return max(1, self.settings.daily_target), ""
+
+    def _update_count(self):
+        since = count_since(self.store)
         counts = self.store.counts(since)
         b, r = counts[BUILDING], counts[ROAD]
-        target = max(1, self.settings.daily_target)
+        target, source = self.target()
         both = self.settings.target_counts == "all"
         count = b["edited"] + (r["edited"] if both else 0)
-        self.pb_today.setMaximum(target)
-        self.pb_today.setValue(min(target, count))
-        self.pb_today.setFormat("%d / %d %s" % (count, target, "buildings and roads" if both else "buildings"))
+        self.pb_today.setMaximum(max(1, target))
+        self.pb_today.setValue(min(max(1, target), count))
+        what = "buildings and roads" if both else "buildings"
+        self.pb_today.setFormat("%d / %d %s%s" % (count, target, what, " (your %s)" % source if source else ""))
+        self.pb_today.setToolTip("Target: the buildings of your grids added up (the grids still open or handed out "
+                                 "since the count started)" if source else
+                                 "Target: the number in ⚙ Settings (no grid with a date is listed)")
         self.lbl_stats.setText("Buildings: %d new · %d changed · %d deleted<br>Roads: %d new · %d changed · %d deleted"
                                % (b[ADDED], b[CHANGED], b[DELETED], r[ADDED], r[CHANGED], r[DELETED]))
         self.lbl_grids.setText("Grids done: %d%s" % (
             counts["grids"], " / %d" % self.settings.grid_target if self.settings.grid_target else ""))
-        self.btn_grid.setEnabled(self.grid() is not None)
-        self._fill_log(since)
-        self.refresh_grids()
 
     def start_new_count(self, confirm=True):
         """Count from 0 from now on. Only this resets the count: never midnight."""
@@ -1111,10 +1213,10 @@ class HorusDock(QDockWidget):
             answer = QMessageBox.question(
                 self, "Start new count",
                 "Start counting your edits from 0 now?\n\nThe count since %s ends here. Your saved edits stay in "
-                "the log on this computer." % _since_text(count_since()))
+                "the log on this computer." % _since_text(count_since(self.store)))
             if answer != QMessageBox.StandardButton.Yes:
                 return False
-        start_new_count()
+        start_new_count(store=self.store)
         self.refresh()
         self.push("New count started: your edits count from 0.", 3)
         return True
@@ -1179,11 +1281,12 @@ class HorusDock(QDockWidget):
             self.cells = []
             self.grids.clear()
             self.lbl_grid_fields.setText("Couldn't count the buildings in your grids: %s" % e)
+            self._update_count()
             return
         self.grids.clear()
         grey = QBrush(QColor("gray"))
         for cell, _geom in self.cells:
-            since = cell.start.strftime("%Y-%m-%d %H:%M:%S") if cell.start is not None else count_since()
+            since = cell.start.strftime("%Y-%m-%d %H:%M:%S") if cell.start is not None else count_since(self.store)
             cell.edited = self.store.edited_in_grid(cell.label, since)
             left = cell.left(now)
             it = QTreeWidgetItem([cell.label, str(cell.buildings), str(cell.edited),
@@ -1200,9 +1303,30 @@ class HorusDock(QDockWidget):
                 it.setToolTip(4, "Handed out %s, expires %s" % (cell.start.strftime("%d %b %H:%M"),
                                                                cell.expires.strftime("%d %b %H:%M")))
             self.grids.addTopLevelItem(it)
+        self._add_total_row(now)
         for col in range(self.grids.columnCount()):
             self.grids.resizeColumnToContents(col)
         self.lbl_grid_fields.setText(self._grid_fields_text(grid, id_field, date_field, count_field))
+        self._update_count()
+
+    def _add_total_row(self, now):
+        """Your grids added up: the buildings to do today, without a calculator."""
+        since = datetime.datetime.strptime(count_since(self.store), "%Y-%m-%d %H:%M:%S")
+        cells = counted_cells(self.cells, now, since)
+        if not cells:
+            return
+        total = sum(c.buildings for c in cells)
+        edited = sum(c.edited for c in cells)
+        it = QTreeWidgetItem(["Total (%d)" % len(cells), str(total), str(edited), str(max(0, total - edited)), ""])
+        f = QFont()
+        f.setBold(True)
+        for col in range(5):
+            it.setFont(col, f)
+        for col in (1, 2, 3):
+            it.setTextAlignment(col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        it.setToolTip(0, "The grids still open, and those handed out since the count started, added up. "
+                         "This is your daily target unless you set a number in ⚙ Settings.")
+        self.grids.addTopLevelItem(it)
 
     def _grid_fields_text(self, grid, id_field, date_field, count_field):
         if grid is None:
@@ -1243,7 +1367,7 @@ class HorusDock(QDockWidget):
 
     def write_report(self, path):
         """Saved edits since the count started, and their totals per grid cell, from the private file on this computer."""
-        since = count_since()
+        since = count_since(self.store)
         rows = self.store.edits_since(since)
         with open(path, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
@@ -1267,7 +1391,6 @@ class HorusDock(QDockWidget):
         restore_left_boosts()
         if self.boost.on:
             self.boost.set_on(True)
-        self.basehint.load()
         self._autodetect_layers()
         self._on_imagery(self.imagery.current())
         self.refresh()
@@ -1286,6 +1409,7 @@ class HorusDock(QDockWidget):
         if self.task is not None:
             self.task.cancel()
         self.live.stop()
+        self.saves.stop()
         self.earth.cleanup()
         self.work.watch(None, None)
         self._clock.stop()
@@ -1302,7 +1426,6 @@ class HorusDock(QDockWidget):
             except (TypeError, RuntimeError):
                 pass
         self.hl.clear()
-        self.basehint.cleanup()
         self.blink.cleanup()
         self.boost.cleanup()
         self.reference.cleanup()

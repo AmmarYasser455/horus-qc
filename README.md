@@ -73,24 +73,33 @@ Open the panel with the 👁 toolbar icon or **Ctrl+Alt+H**.
 
 Every check runs live except **Road not connected to network**, which needs the whole road network: press Check for that one. Live stays on until you untick it, also after restarting QGIS.
 
+**Hide marks**, next to *Live*, hides the problem dots on the map so you can see the imagery under them; the list keeps working.
+
+**When QGIS won't save.** QGIS can refuse to save a layer and only say *Could not commit changes*: its own geometry checks found an overlap, or the database refused a new or deleted building. A moment after a refused save, Horus tells you why: it checks your unsaved buildings for what usually blocks a save (overlapping, duplicate or inside buildings, buildings across the grid edge or outside all grids, broken outlines), puts them on the Check tab, and translates QGIS's own message into plain words (a rule of the table, a lock, another editor, a lost connection). **Why?** in the message shows the details. Horus never saves, discards or changes your edits.
+
+Edits left unsaved for long are the ones a database most often refuses, so after 15 minutes of unsaved building edits the Check tab reminds you to save.
+
 ### 2 Edit log
 Every time you **save** your edits, Horus logs each building and road you added, changed or deleted, with the time, your name and the grid cell it lies in (the grid layer's display name, set in its *Layer Properties › Display*). Undone or discarded edits are never logged, and editing the same building twice counts it once.
 
-- **Today** shows your progress towards the daily target (buildings, or buildings and roads, in ⚙ Settings), new / changed / deleted buildings and roads, and finished grids. **Grid done** counts the selected grid cell, or the one at the map centre (press again to undo).
-- **Saved edits today** lists every edit, newest first. Double-click one to zoom to it.
+- **The count** shows your progress towards the target, new / changed / deleted buildings and roads, and finished grids. It runs until you press **Start new count**, not until midnight. **Grid done** counts the selected grid cell, or the one at the map centre (press again to undo).
+- **The target** is the buildings of your grids added up (the *Total* row of *Your grids*): two grids of 500 and 400 buildings make a target of 900, with no calculator and nothing to type in Settings. Without a dated grid, the number in ⚙ Settings is used.
+- **Saved edits** lists every edit since the count started, newest first. Double-click one to zoom to it.
 - **Your grids** lists the grids handed out to you in the last 24 hours, soonest to expire first:
 
   | Grid | Buildings | Edited | Left | Time left |
   |---|---|---|---|---|
   | the grid's ID | its number of buildings, from the grid table | different buildings you saved in it since it was handed out | Buildings − Edited | until it expires (24 hours after its date) |
 
-  It updates by itself when you save, when the grid table changes and every minute. Expired grids stay listed in grey for a day. Double-click a grid to zoom to it.
+  A **Total** row adds up the grids still open and those handed out since the count started. It updates by itself when you save, when the grid table changes and every minute. Expired grids stay listed in grey for a day. Double-click a grid to zoom to it.
 
-  Horus finds the **ID**, **date** and **buildings count** fields of your grid layer by their names (for example `grid_no`, `date` / `تاريخ`, `buildings` / `عدد_المباني`); pick them yourself in ⚙ Settings › *Your grids* if needed, and change the 24 hours there too. A date without a time starts at midnight. If the grid table has no count, Horus counts the buildings whose centre lies in the grid. If it has no date field, the grids on the map view are listed.
+  Horus finds the **ID**, **date** and **buildings count** fields as soon as you choose your grid layer, from their names (for example `grid_no`, `date` / `تاريخ`, `buildings` / `عدد_المباني`) and their values (a date typed as text is recognised too). ⚙ Settings › *Your grids* shows what it found; change a field there only if it's wrong, and change the 24 hours there too. A date without a time starts at midnight. If the grid table has no count, Horus counts the buildings whose centre lies in the grid. If it has no date field, the grids on the map view are listed.
 - **Export today's report** writes a CSV of the edits and a summary per grid (buildings and roads edited, buildings in the grid).
 
+**Moving to another computer.** ⚙ Settings › *Your edit log* › **Keep it in a folder…**: choose a USB stick or a shared drive. Your saved edits, your count and your settings are kept there (one file per editor, so a team can share a folder). On the other computer choose the same folder and your count continues where you left it. Nothing is lost when you switch: both logs are added together. An organisation can set the folder for everyone with the environment variable `HORUS_QC_LOG_FOLDER`.
+
 ### ⚙ Settings
-Your name, the daily target, live checks, your grid layer's ID / date / buildings fields and how long a grid lasts, which problems to look for, and every threshold. You only need it to tune Horus to your project.
+Your name, the target, live checks, where your edit log is kept, your grid layer's ID / date / buildings fields and how long a grid lasts, which problems to look for, and every threshold. You only need it to tune Horus to your project.
 
 ### Imagery
 Press **Imagery** at the top of the panel and pick a source. Horus shows it under all your layers, one source at a time, and **Next imagery** (Vector › Horus QC, give it a shortcut in *Settings › Keyboard Shortcuts*) switches to the next one, so you can compare the imagery over the same building.
@@ -104,6 +113,8 @@ Open Google Earth Pro yourself first, then press **Google Earth** at the top of 
 The arrow next to the button chooses:
 - **What to show in Google Earth**: your buildings, roads, grid cells (with their IDs) and the problems around the map view, with the selected problem highlighted. Compare your outlines with Google Earth's imagery and its history. What you edit appears without saving.
 - **The imagery date**: Google Earth decides (its history slider), the newest imagery, or the imagery of a date you choose.
+
+If Google Earth once fails to read the file (an antivirus scan at that moment), it stops refreshing that link until you refresh it by hand. Horus gives Google Earth fresh links every half minute while you move the map, so a stuck sync starts again by itself. On a **slow computer**, tick **Light mode for a slow computer** in the arrow menu: Google Earth reads the map once a second instead of three times, and fewer buildings and roads are sent.
 
 For the quickest follow, set **Tools › Options › Navigation › Fly-To Speed** in Google Earth Pro to its fastest. It works through small files in a temporary folder on your computer. Google Earth reads them there; Horus sends nothing anywhere.
 
@@ -134,7 +145,7 @@ Horus QC makes **no network requests** of its own, with one exception you start 
 
 ## Your data and database
 
-Horus **never** adds or changes fields, tables or indexes, **never edits your features** and **never saves edits for you**. It only reads layers. The edit log is kept in a private file in your QGIS profile, with no geometry, coordinates or connection details: layers are stored as a hash of where they come from, features by their primary key, grid cells by their name. A test fails the build if code that could do otherwise is added.
+Horus **never** adds or changes fields, tables or indexes, **never edits your features** and **never saves edits for you**. It only reads layers. The edit log is kept in a private file in your QGIS profile (or the folder you chose), with no geometry, coordinates or connection details: layers are stored as a hash of where they come from, features by their primary key, grid cells by their name. A test fails the build if code that could do otherwise is added.
 
 ## Development
 

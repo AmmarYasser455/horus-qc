@@ -50,16 +50,6 @@ class HorusQcPlugin:
         self.act_marks.setToolTip("Hide or show the problem dots on the map")
         self.act_marks.triggered.connect(lambda *_: self.ensure_dock().set_marks_visible(not self.dock.marks.visible))
 
-        self.act_hint = QAction("Horus QC: Base hint on/off", self.iface.mainWindow())
-        self.act_hint.setToolTip("Show where the selected building's base should be, from the lean you picked")
-        self.act_hint.triggered.connect(lambda *_: self.ensure_dock().btn_hint.toggle())
-        self.act_pick = QAction("Horus QC: Pick the lean (roof corner, then base corner)", self.iface.mainWindow())
-        self.act_pick.triggered.connect(lambda *_: self.ensure_dock().pick_lean())
-        self.act_up = QAction("Horus QC: Base hint one floor more", self.iface.mainWindow())
-        self.act_up.triggered.connect(lambda *_: self.ensure_dock().hint_floors(1))
-        self.act_down = QAction("Horus QC: Base hint one floor less", self.iface.mainWindow())
-        self.act_down.triggered.connect(lambda *_: self.ensure_dock().hint_floors(-1))
-
         self.act_boost = QAction("Horus QC: Shadow boost on/off", self.iface.mainWindow())
         self.act_boost.setToolTip("Stronger contrast on your imagery, so the shadows of narrow alleys stand out")
         self.act_boost.triggered.connect(lambda *_: self.ensure_dock().boost.set_on(not self.dock.boost.on))
@@ -74,7 +64,6 @@ class HorusQcPlugin:
         for act, shortcut in ((self.act_panel, "Ctrl+Alt+H"), (self.act_run, ""), (self.act_live, ""), (self.act_marks, ""),
                               (self.act_imagery, ""),
                               (self.act_earth, ""), (self.act_reopen, ""),
-                              (self.act_hint, ""), (self.act_pick, ""), (self.act_up, ""), (self.act_down, ""),
                               (self.act_boost, ""), (self.act_blink, ""), (self.act_reference, "")):
             if not act.icon().isNull():
                 self.toolbar.addAction(act)

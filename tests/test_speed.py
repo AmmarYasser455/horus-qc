@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET  # nosec B405 - tests parse KML Horus wrote
 
 from qgis.PyQt.QtCore import QCoreApplication, QSettings
 from qgis.core import (
-    QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsPointXY, QgsProject, QgsRasterLayer, QgsRectangle,
+    QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsProject, QgsRasterLayer, QgsRectangle,
     QgsVectorFileWriter, QgsVectorLayer,
 )
 from qgis.gui import QgsMapCanvas
@@ -188,6 +188,23 @@ class Store(unittest.TestCase):
         s = LocalStore(path)
         self.assertEqual(s.counts(self.midnight)["grids"], 1)
         s.close()
+
+    def test_logs_from_two_computers_add_up_once(self):
+        other = LocalStore(os.path.join(self.dir, "usb", "horus_log_me.sqlite"))
+        self.log(("08:00:00", "B", BUILDING, "pk:1", "changed", "A1"))
+        other.log_edits([(today_text() + " 08:00:00", "me", "B", BUILDING, "name", "pk:1", "changed", "A1"),
+                         (today_text() + " 09:00:00", "me", "B", BUILDING, "name", "pk:2", "added", "A1")])
+        other.set_grid_done(today_text() + " 10:00:00", "G", "pk:5")
+        other.set_meta("count_since", self.midnight)
+        self.assertEqual(self.store.merge_from(other.path), 1)  # the shared edit is not added twice
+        self.assertEqual(self.store.merge_from(other.path), 0)  # safe to repeat
+        t = self.store.counts(self.midnight)
+        self.assertEqual((t[BUILDING]["edited"], t["grids"]), (2, 1))
+        self.assertEqual(other.meta("count_since"), self.midnight)
+        self.assertEqual(self.store.merge_from(os.path.join(self.dir, "missing.sqlite")), 0)
+        other.close()
+        with self.assertRaises(Exception):
+            LocalStore(os.path.join(self.dir, "s", "review.sqlite", "x", "y.sqlite"), strict=True)
 
     def test_unwritable_place_falls_back_to_memory(self):
         blocker = os.path.join(self.dir, "file")
@@ -385,7 +402,7 @@ class Earth(unittest.TestCase):
         self.e.set_on(True)
         self.assertEqual(self.opened, [self.e.link_path])
         self.assertIn("<LookAt>", self.view())
-        spin(2.8)
+        spin(2.5)
         self.assertNotIn("<LookAt>", self.view())  # Google Earth is free again
         self.canvas.setExtent(QgsRectangle(500100, 0, 500500, 300))
         spin(0.6)
@@ -413,8 +430,13 @@ class Earth(unittest.TestCase):
             self.assertNotIn("http://1", text)
         with open(self.e.link_path, encoding="utf-8") as fh:
             link = fh.read()
-        self.assertEqual(link.count("<NetworkLink>"), 2)  # the view, and your layers
-        self.assertIn("<refreshInterval>0.3</refreshInterval>", link)  # faster than the 1 s of 2.1
+        self.assertEqual(link.count("<NetworkLink>"), 1)  # one link to sync.kml, never rewritten
+        self.assertIn("<href>sync.kml</href>", link)
+        with open(self.e.sync_path, encoding="utf-8") as fh:
+            sync = fh.read()
+        ET.fromstring(sync.encode("utf-8"))
+        self.assertEqual(sync.count("<NetworkLink>"), 2)  # the view, and your layers
+        self.assertIn("<refreshInterval>0.3</refreshInterval>", sync)  # faster than the 1 s of 2.1
 
     def test_history_date_goes_with_the_view(self):
         self.e.set_on(True)
@@ -491,6 +513,58 @@ class Earth(unittest.TestCase):
         QgsProject.instance().removeMapLayer(lyr.id())
 
 
+    def sync_text(self):
+        with open(self.e.sync_path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_stuck_links_are_healed_while_the_map_moves(self):
+        clock = {"t": 1000.0}
+        self.e.clock = lambda: clock["t"]
+        self.e.set_on(True)
+        first = self.sync_text()
+        with open(self.e.link_path, encoding="utf-8") as fh:
+            link = fh.read()
+        self.canvas.setExtent(QgsRectangle(500100, 0, 500500, 300))
+        spin(0.3)
+        self.assertEqual(self.sync_text(), first)  # not yet: fresh links at most every half minute
+        clock["t"] += 31
+        self.canvas.setExtent(QgsRectangle(500200, 0, 500600, 300))
+        spin(0.3)
+        self.assertNotEqual(self.sync_text(), first)  # Google Earth rebuilds its links: a stuck one works again
+        with open(self.e.link_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), link)  # the file opened in Google Earth never changes
+        before = len(self.opened)
+        self.e.reopen()
+        self.assertEqual(len(self.opened), before + 1)
+
+    def test_unchanged_files_are_not_written_again(self):
+        self.e.layers_source = lambda limit: "<name>same</name>"
+        self.e.set_on(True)
+        stamp = os.stat(self.e.layers_path).st_mtime_ns
+        os.utime(self.e.layers_path, ns=(1, 1))
+        self.e._write_layers()
+        self.assertEqual(os.stat(self.e.layers_path).st_mtime_ns, 1)  # same text: left alone
+        self.e.layers_source = lambda limit: "<name>changed</name>"
+        self.e._write_layers()
+        self.assertNotEqual(os.stat(self.e.layers_path).st_mtime_ns, 1)
+        self.assertTrue(stamp)
+
+    def test_light_mode_for_a_slow_computer(self):
+        limits = []
+        self.e.layers_source = lambda limit: limits.append(limit) or ""
+        self.e.set_on(True)
+        self.assertIn("<refreshInterval>0.3</refreshInterval>", self.sync_text())
+        self.e.set_speed("light")
+        sync = self.sync_text()
+        self.assertIn("<refreshInterval>1.0</refreshInterval>", sync)  # the camera once a second
+        self.assertIn("<refreshInterval>6.0</refreshInterval>", sync)
+        self.e._write_layers()
+        self.assertEqual((limits[0], limits[-1]), (1500, 400))  # fewer features to draw
+        self.assertGreaterEqual(self.e._hold.interval(), 3000)  # a slow Google Earth still gets the camera
+        self.e.set_speed("normal")
+        self.assertIn("<refreshInterval>0.3</refreshInterval>", self.sync_text())
+
+
 class BrokenData(unittest.TestCase):
     def test_safe_point_never_raises(self):
         from horus_qc.core.geomutils import safe_point
@@ -562,43 +636,6 @@ class SavedSettings(unittest.TestCase):
         self.assertGreaterEqual(moved, today_text())
         s.setValue(COUNT_SINCE, "garbage")
         self.assertEqual(count_since(), today_text() + " 00:00:00")
-
-
-class BaseHintMaths(unittest.TestCase):
-    def test_lean_per_floor_and_ghost(self):
-        from horus_qc.ui.basehint import describe, ghost_of, lean_between
-
-        crs = QgsCoordinateReferenceSystem("EPSG:32636")
-        dx, dy = lean_between(QgsPointXY(500010, 3300010), QgsPointXY(500007, 3300006), crs, floors=2)
-        self.assertAlmostEqual(dx, -1.5, places=6)
-        self.assertAlmostEqual(dy, -2.0, places=6)
-        self.assertEqual(describe(-1.5, -2.0), "2.50 m towards SW (217°)")
-        g = QgsGeometry.fromWkt(sq(500000, 3300000, 10))
-        ghost = ghost_of(g, crs, (dx, dy), 3)
-        self.assertAlmostEqual(ghost.boundingBox().xMinimum(), 500000 - 4.5, places=6)
-        self.assertAlmostEqual(ghost.boundingBox().yMinimum(), 3300000 - 6.0, places=6)
-        self.assertAlmostEqual(ghost.area(), g.area(), places=6)  # same shape, only moved
-        # works the same on a layer in degrees
-        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
-        ll = QgsGeometry.fromWkt("POLYGON((31.2 30.0, 31.2001 30.0, 31.2001 30.0001, 31.2 30.0001, 31.2 30.0))")
-        moved = ghost_of(ll, wgs, (0.0, -10.0), 1)
-        self.assertAlmostEqual((ll.centroid().asPoint().y() - moved.centroid().asPoint().y()) * 111000, 10.0, delta=0.2)
-        for nothing in (None, QgsGeometry()):
-            self.assertIsNone(ghost_of(nothing, crs, (dx, dy), 1))
-        self.assertIsNone(ghost_of(g, crs, None, 1))
-
-    def test_ladder_rungs_and_their_numbers(self):
-        from horus_qc.ui.basehint import ghosts_of, leading_corner
-
-        crs = QgsCoordinateReferenceSystem("EPSG:32636")
-        g = QgsGeometry.fromWkt(sq(500000, 3300000, 10))
-        rungs = ghosts_of(g, crs, (-1.0, -2.0), [1, 2, 3])
-        self.assertEqual([n for n, _g in rungs], [1, 2, 3])
-        self.assertAlmostEqual(rungs[2][1].boundingBox().xMinimum(), 500000 - 3.0, places=6)
-        corner = leading_corner(rungs[0][1], (-1.0, -2.0))  # leaning towards SW: the lower-left corner
-        self.assertAlmostEqual(corner.x(), 500000 - 1.0, places=6)
-        self.assertAlmostEqual(corner.y(), 3300000 - 2.0, places=6)
-        self.assertEqual(ghosts_of(None, crs, (1, 1), [1]), [])
 
 
 class AlleyHelpers(unittest.TestCase):
