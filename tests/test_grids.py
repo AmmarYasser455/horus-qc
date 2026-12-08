@@ -51,6 +51,19 @@ class Fields(unittest.TestCase):
                                   "g", "memory")
         self.assertEqual(detect_fields(no_count), ("grid_id", "date", ""))
 
+    def test_dates_kept_as_text_are_found_by_their_values(self):
+        lyr = QgsVectorLayer("Polygon?crs=EPSG:32636&field=zone:string&field=handed:string&field=cnt:integer",
+                             "g", "memory")
+        f = QgsFeature(lyr.fields())
+        f.setAttributes(["Z1", "05/12/2026 08:00", 300])
+        f.setGeometry(QgsGeometry.fromWkt(sq(0, 0, 10)))
+        lyr.dataProvider().addFeatures([f])
+        self.assertEqual(detect_fields(lyr)[1:], ("handed", "cnt"))  # no date-like name: its values tell
+        # among several date fields, the one named like a hand-out date wins over a creation stamp
+        two = QgsVectorLayer("Polygon?crs=EPSG:32636&field=created:datetime&field=grid_date:date&field=no:integer",
+                             "g", "memory")
+        self.assertEqual(detect_fields(two)[1], "grid_date")
+
     def test_chosen_fields_win_and_missing_ones_are_ignored(self):
         lyr = grid_layer([])
         self.assertEqual(detect_fields(lyr, "buildings", "assigned", "grid_no"), ("buildings", "assigned", "grid_no"))

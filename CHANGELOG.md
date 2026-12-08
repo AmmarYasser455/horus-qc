@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.3.0 (2026-12-08)
+
+### Added
+- **Your target from your grids**: *Your grids* has a **Total** row, and the target is the buildings of your grids added up (grid 5 with 500 and grid 4 with 400 make 900). No calculator, nothing to type in Settings. Without a dated grid, the number in Settings is used.
+- **Why wasn't it saved?** When QGIS refuses to save your buildings (its geometry checks, or the database refusing a new, changed or deleted building), Horus says why a moment later: overlapping, duplicate or inside buildings and buildings across the grid edge in your unsaved edits go to the Check tab, and QGIS's own message is put in plain words. Horus never touches the edits.
+- A reminder on the Check tab after 15 minutes of unsaved building edits.
+- **Your edit log in a folder you choose** (USB stick or shared drive): your count, saved edits and settings continue on another computer. Both logs are added together when you switch, so nothing is lost. `HORUS_QC_LOG_FOLDER` sets it for a whole organisation.
+- **Light mode for a slow computer** in the Google Earth menu.
+
+### Changed
+- **Grid fields are found as soon as you choose the grid layer**, also from their values (dates typed as text), and ⚙ Settings shows them filled in.
+- **Hide marks** moved up, next to *Live*.
+- **Google Earth sync**: a link stuck after one failed read starts again by itself (fresh links every half minute while the map moves); unchanged files are no longer rewritten, layers are rebuilt less often, and the camera waits longer for a busy Google Earth.
+
+### Removed
+- **Base hint** (the roof-to-base ghost and floor ladder) and its menu actions.
+
 ## 2.2.0 (2026-12-05)
 
 ### Added

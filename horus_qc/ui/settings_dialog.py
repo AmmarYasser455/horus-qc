@@ -1,5 +1,8 @@
 """The ⚙ Settings window: every option and threshold, out of the way of the main panel."""
 
+import html
+import os
+
 from qgis.PyQt.QtCore import Qt
 from qgis.gui import QgsFieldComboBox
 from qgis.PyQt.QtWidgets import (
@@ -8,10 +11,13 @@ from qgis.PyQt.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPushButton,
     QScrollArea,
     QSpinBox,
     QTreeWidget,
@@ -22,6 +28,7 @@ from qgis.PyQt.QtWidgets import (
 
 from ..core.catalog import BUILDING_CHECKS, ROAD_CHECKS
 from ..core.settings import SETTING_SPECS, TARGETS, QcSettings, network_forbidden
+from ..core.store import default_path, log_file_in
 
 
 class SettingsDialog(QDialog):
@@ -45,8 +52,14 @@ class SettingsDialog(QDialog):
         self.ed_editor = QLineEdit(self.s.editor)
         self.ed_editor.editingFinished.connect(lambda: self._set("editor", self.ed_editor.text().strip() or "editor"))
         f.addRow("Your name", self.ed_editor)
+        self.chk_grid_target = QCheckBox("Target = the buildings of my grids, added up")
+        self.chk_grid_target.setToolTip("The Total row of Your grids: the grids still open, or handed out since the "
+                                        "count started. The number below is used when no grid is listed.")
+        self.chk_grid_target.setChecked(self.s.target_from_grids)
+        self.chk_grid_target.toggled.connect(lambda v: self._set("target_from_grids", bool(v)))
+        f.addRow(self.chk_grid_target)
         self.sp_target = self._int(self.s.daily_target, 1, 100000, lambda v: self._set("daily_target", v))
-        f.addRow("Daily target", self.sp_target)
+        f.addRow("Target without grids", self.sp_target)
         self.cb_counts = QComboBox()
         self.cb_counts.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_counts.setMinimumContentsLength(12)
@@ -63,12 +76,34 @@ class SettingsDialog(QDialog):
         self.chk_live.setChecked(self.s.live_check)
         self.chk_live.toggled.connect(lambda v: self._set("live_check", v))
         f.addRow(self.chk_live)
-        note = QLabel("Your saved edits are logged in a private file on this computer. Horus never adds fields to your "
-                      "layers and never saves your edits for you.")
+        lay.addWidget(you)
+
+        # ---------------------------------------------------------- your edit log
+        lg = QGroupBox("Your edit log")
+        lf = QVBoxLayout(lg)
+        self.lbl_log = QLabel()
+        self.lbl_log.setWordWrap(True)
+        self.lbl_log.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lf.addWidget(self.lbl_log)
+        row = QHBoxLayout()
+        self.btn_log_folder = QPushButton("Keep it in a folder…")
+        self.btn_log_folder.setToolTip("A USB stick or a shared drive you can open on every computer you work on. "
+                                       "Your saved edits, your count and these settings go on from there.")
+        self.btn_log_folder.clicked.connect(self._choose_log_folder)
+        self.btn_log_here = QPushButton("Back to this computer")
+        self.btn_log_here.clicked.connect(lambda *_: (self.dock.use_log_file(""), self._show_log()))
+        row.addWidget(self.btn_log_folder)
+        row.addWidget(self.btn_log_here)
+        row.addStretch(1)
+        lf.addLayout(row)
+        note = QLabel("Moving to another computer: choose the same folder there and your count continues. Nothing is "
+                      "lost when you switch: both logs are added together. The file holds no geometry or coordinates. "
+                      "Horus never adds fields to your layers and never saves your edits for you.")
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
-        f.addRow(note)
-        lay.addWidget(you)
+        lf.addWidget(note)
+        lay.addWidget(lg)
+        self._show_log()
 
         # ---------------------------------------------------------- your grids
         gb = QGroupBox("Your grids")
@@ -82,17 +117,17 @@ class SettingsDialog(QDialog):
                                   (self.cb_count, "grid_count_field", auto_count)):
             combo.setAllowEmptyFieldName(True)
             combo.setLayer(grid)
-            combo.setField(getattr(self.s, attr))
-            combo.setToolTip("Blank: Horus picks it from the field names%s" % (" (now: %s)" % auto if auto else ""))
+            combo.setField(getattr(self.s, attr) or auto)  # what Horus found, filled in for you
+            combo.setToolTip("Found from the grid layer's field names and values. Change it only if it's wrong.")
             combo.fieldChanged.connect(lambda name, a=attr: self._set(a, name))
         g.addRow("Grid ID field", self.cb_id)
         g.addRow("Date field", self.cb_date)
         g.addRow("Buildings count field", self.cb_count)
         self.sp_hours = self._dbl(self.s.grid_hours, 1, 240, 1, " h", lambda v: self._set("grid_hours", float(v)), 0)
         g.addRow("A grid expires after", self.sp_hours)
-        hint = QLabel("Blank fields are picked from their names (id, no, grid… date, تاريخ… buildings, count, عدد…). "
-                      "A date without a time starts at midnight. Without a count field Horus counts the buildings "
-                      "inside each grid.")
+        hint = QLabel("Horus fills these in when you choose your grid layer, from the field names (id, no, grid… date, "
+                      "تاريخ… buildings, count, عدد…) and the values. A date without a time starts at midnight. "
+                      "Without a count field Horus counts the buildings inside each grid.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray;")
         g.addRow(hint)
@@ -169,6 +204,22 @@ class SettingsDialog(QDialog):
         outer.addWidget(bb)
 
     # ---------------------------------------------------------- helpers
+    def _show_log(self):
+        here = not self.dock.log_file() or self.dock.store.path == default_path()
+        self.lbl_log.setText("Kept on this computer." if here else
+                             "Kept in <b>%s</b>" % html.escape(os.path.dirname(self.dock.store.path)))
+        self.btn_log_here.setEnabled(not here)
+
+    def _choose_log_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Keep your edit log in", os.path.dirname(self.dock.store.path))
+        if folder:
+            before = self.dock.settings
+            self.dock.use_log_file(log_file_in(folder, self.s.editor))
+            if self.dock.settings is not before:  # a log from another computer brought its settings
+                self.close()
+                return
+            self._show_log()
+
     def _int(self, value, lo, hi, cb):
         sp = QSpinBox()
         sp.setRange(lo, hi)
@@ -207,6 +258,7 @@ class SettingsDialog(QDialog):
             sp.setValue(getattr(d, attr))
         self.chk_live.setChecked(d.live_check)
         self.sp_target.setValue(d.daily_target)
+        self.chk_grid_target.setChecked(d.target_from_grids)
         self.sp_grids.setValue(d.grid_target)
         self.sp_hours.setValue(d.grid_hours)
         self.cb_id.setField(d.grid_id_field)

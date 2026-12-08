@@ -2,6 +2,7 @@
 
 import datetime
 import getpass
+import json
 from dataclasses import dataclass, field, fields
 
 from qgis.PyQt.QtCore import QSettings
@@ -10,37 +11,56 @@ from .catalog import CHECKS, DEFAULT_ENABLED
 
 PREFIX = "horus_qc/"
 TARGETS = [("buildings", "edited buildings"), ("all", "edited buildings and roads")]
-# saved by Horus 1.x for the Review mode and shape checks removed in 2.0
+# saved by Horus 1.x for the Review mode and shape checks removed in 2.0, and the base hint removed in 2.3
 OBSOLETE = ("min_area_m2", "max_area_m2", "square_min_dev_deg", "square_max_dev_deg", "spike_angle_deg",
             "road_setback_m", "min_road_length_m", "nudge_m", "nudge_big_m", "auto_zoom", "zoom_scale",
-            "serpentine_band_m", "block_gap_m", "block_ratio", "ref_tolerance_m", "reviewer")
+            "serpentine_band_m", "block_gap_m", "block_ratio", "ref_tolerance_m", "reviewer", "base_ladder")
 
 
 COUNT_SINCE = PREFIX + "count_since"
+SETTINGS_META = "settings"
+COUNT_SINCE_META = "count_since"
+LOG_FILE = PREFIX + "log_file"  # your log in a folder you chose; blank: in the QGIS profile
 SHOW_MARKS = PREFIX + "show_marks"
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
-def count_since():
+def count_since(store=None):
     """When the running edit count started ('YYYY-MM-DD HH:MM:SS').
 
     It only moves when you press *Start new count*, never at midnight. The first time
     (or after an update from 2.0, which counted per day) it starts at today's midnight,
-    so what you saved today keeps counting.
+    so what you saved today keeps counting. A log file in a folder you chose carries its
+    own start, so the count goes on on another computer.
     """
     s = QSettings()
+    if store is not None:
+        raw = str(store.meta(COUNT_SINCE_META) or "")
+        if _valid_time(raw):
+            s.setValue(COUNT_SINCE, raw)
+            return raw
     raw = str(s.value(COUNT_SINCE, "") or "")
-    try:
-        datetime.datetime.strptime(raw, TIME_FORMAT)
+    if _valid_time(raw):
+        if store is not None:
+            store.set_meta(COUNT_SINCE_META, raw)
         return raw
+    return start_new_count(datetime.datetime.combine(datetime.date.today(), datetime.time()), store)
+
+
+def _valid_time(text):
+    try:
+        datetime.datetime.strptime(text, TIME_FORMAT)
+        return True
     except ValueError:
-        return start_new_count(datetime.datetime.combine(datetime.date.today(), datetime.time()))
+        return False
 
 
-def start_new_count(when=None):
+def start_new_count(when=None, store=None):
     """Start counting from 0 at ``when`` (default: now). Returns the saved start."""
     text = (when or datetime.datetime.now()).strftime(TIME_FORMAT)
     QSettings().setValue(COUNT_SINCE, text)
+    if store is not None:
+        store.set_meta(COUNT_SINCE_META, text)
     return text
 
 
@@ -67,6 +87,18 @@ def earth_layers():
 
 def set_earth_layers(kinds):
     QSettings().setValue(EARTH_LAYERS, ",".join(sorted(kinds)))
+
+
+EARTH_SPEED = PREFIX + "earth_speed"
+
+
+def earth_speed():
+    """'normal', or 'light' for slow computers."""
+    return "light" if str(QSettings().value(EARTH_SPEED, "normal")) == "light" else "normal"
+
+
+def set_earth_speed(speed):
+    QSettings().setValue(EARTH_SPEED, "light" if speed == "light" else "normal")
 
 
 def earth_history():
@@ -121,7 +153,8 @@ class QcSettings:
     isolated_max_length_m: float = 300.0
     # edit log and daily target
     editor: str = field(default_factory=_default_editor)
-    daily_target: int = 600
+    daily_target: int = 600  # used when no grid with a date is listed
+    target_from_grids: bool = True  # the target is the buildings of your grids, added up
     target_counts: str = "buildings"  # buildings | all
     grid_target: int = 0
     # your grids: blank field names are detected from the grid layer
@@ -175,12 +208,41 @@ class QcSettings:
 
     def save(self):
         s = QSettings()
+        for name, val in self.as_dict().items():
+            s.setValue(PREFIX + name, val)
+        s.setValue(PREFIX + "known_checks", ",".join(sorted(CHECKS)))
+        if self.store is not None:  # your settings travel with your log file
+            self.store.set_meta(SETTINGS_META, json.dumps(self.as_dict(), sort_keys=True))
+            self.store.set_meta("known_checks", ",".join(sorted(CHECKS)))
+
+    store = None  # the edit log carrying these settings to another computer (set by the panel)
+
+    def as_dict(self):
+        out = {}
         for f in fields(self):
             val = getattr(self, f.name)
-            if f.name == "enabled_checks":
-                val = ",".join(sorted(val))
-            s.setValue(PREFIX + f.name, val)
-        s.setValue(PREFIX + "known_checks", ",".join(sorted(CHECKS)))
+            out[f.name] = ",".join(sorted(val)) if f.name == "enabled_checks" else val
+        return out
+
+    @staticmethod
+    def adopt_from(store):
+        """Copy the settings saved in a log file (from another computer) into this computer's settings."""
+        raw = store.meta(SETTINGS_META) if store is not None else ""
+        try:
+            saved = json.loads(raw) if raw else {}
+        except ValueError:
+            return False
+        if not isinstance(saved, dict) or not saved:
+            return False
+        s = QSettings()
+        names = {f.name for f in fields(QcSettings)}
+        for name, val in saved.items():
+            if name in names:
+                s.setValue(PREFIX + name, val)
+        known = store.meta("known_checks")
+        if known:
+            s.setValue(PREFIX + "known_checks", known)
+        return True
 
 
 # (attribute, label, min, max, step, decimals, group) for the Settings tab

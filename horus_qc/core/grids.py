@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from qgis.core import QgsCoordinateTransform, QgsFeatureRequest, QgsGeometry, QgsProject, QgsRectangle
 
 from .geomutils import safe_point
+from .store import _no_geometry as no_geometry
 
 # field names tried in order (lower case); names containing these parts come next
 ID_NAMES = ("grid_id", "gridid", "grid_no", "grid_num", "grid_code", "grid", "cell_id", "id", "no", "num",
@@ -21,8 +22,9 @@ DATE_NAMES = ("date", "grid_date", "assigned", "assign_date", "start", "start_da
               "التاريخ", "تاريخ")
 DATE_PARTS = ("date", "time", "assign", "start", "تاريخ")
 COUNT_NAMES = ("buildings", "building_count", "buildings_count", "bldg_count", "bldgs", "n_buildings",
-               "num_buildings", "no_buildings", "count", "عدد_المباني", "المباني", "عدد")
-COUNT_PARTS = ("build", "bldg", "count", "مبان", "عدد")
+               "num_buildings", "no_buildings", "count", "cnt", "total", "عدد_المباني", "المباني", "عدد")
+COUNT_PARTS = ("build", "bldg", "bld", "count", "cnt", "house", "مبان", "منشا", "منشآ", "عدد")
+DATE_SAMPLE = 50  # values read to recognise a date kept as text
 DATE_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d",
                 "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d %H:%M", "%Y/%m/%d")
 SHOW_EXPIRED_HOURS = 24  # expired cells stay listed this long, greyed out
@@ -70,7 +72,29 @@ def detect_fields(layer, id_name="", date_name="", count_name=""):
     def is_number(name):
         return fields.field(name).isNumeric()
 
-    date_field = (date_name if date_name in names else "") or next((n for n in names if is_date(n)), "") \
+    def looks_like_dates(name):
+        """A text field whose values read as dates (a grid table filled from a spreadsheet)."""
+        if fields.field(name).isNumeric():
+            return False
+        idx = fields.indexOf(name)
+        req = QgsFeatureRequest().setSubsetOfAttributes([idx]).setLimit(DATE_SAMPLE * 4)
+        req.setFlags(no_geometry())
+        seen = read = 0
+        for f in layer.getFeatures(req):
+            value = f.attribute(idx)
+            if value is None or str(value).strip() in ("", "NULL"):
+                continue
+            seen += 1
+            read += start_of(value) is not None
+            if seen >= DATE_SAMPLE:
+                break
+        return seen > 0 and read >= 0.8 * seen
+
+    typed = [n for n in names if is_date(n)]
+    date_field = (date_name if date_name in names else "") \
+        or pick("", DATE_NAMES, DATE_PARTS, is_date, ()) or (typed[0] if typed else "") \
+        or pick("", DATE_NAMES, DATE_PARTS, looks_like_dates, ()) \
+        or next((n for n in names if looks_like_dates(n)), "") \
         or pick("", DATE_NAMES, DATE_PARTS, lambda n: True, ())
     count_field = pick(count_name, COUNT_NAMES, COUNT_PARTS, is_number, {date_field})
     id_field = pick(id_name, ID_NAMES, ID_PARTS, lambda n: True, {date_field, count_field})
@@ -204,3 +228,19 @@ def time_left_text(left):
         return "expired"
     h, m = divmod(minutes, 60)
     return "%d h %02d min" % (h, m) if h else "%d min" % m
+
+
+def counted_cells(cells, now, since):
+    """The cells that make your target: still open, or handed out since the count started.
+
+    ``cells`` are GridCells (or (GridCell, geometry) pairs); ``since`` is a datetime.
+    Cells without a date (grids found on the map view) never make a target.
+    """
+    out = []
+    for cell in cells:
+        cell = cell[0] if isinstance(cell, tuple) else cell
+        if cell.start is None:
+            continue
+        if cell.left(now).total_seconds() > 0 or cell.start >= since:
+            out.append(cell)
+    return out
