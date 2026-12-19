@@ -84,17 +84,25 @@ Every time you **save** your edits, Horus logs each building and road you added,
 
 - **The count** shows your progress towards the target, new / changed / deleted buildings and roads, and finished grids. It runs until you press **Start new count**, not until midnight. **Grid done** counts the selected grid cell, or the one at the map centre (press again to undo).
 - **The target** is the buildings of your grids added up (the *Total* row of *Your grids*): two grids of 500 and 400 buildings make a target of 900, with no calculator and nothing to type in Settings. Without a dated grid, the number in ⚙ Settings is used.
-- **Saved edits** lists every edit since the count started, newest first. Double-click one to zoom to it.
+- **Saved edits** lists each edit with its source layer, newest first. Double-click to find the feature in that source, even if the current Buildings file uses the same feature ID.
 - **Your grids** lists the grids handed out to you in the last 24 hours, soonest to expire first:
 
-  | Grid | Buildings | Edited | Left | Time left |
-  |---|---|---|---|---|
-  | the grid's ID | its number of buildings, from the grid table | different buildings you saved in it since it was handed out | Buildings − Edited | until it expires (24 hours after its date) |
+  | # | Grid | Buildings | Edited | Left | Time left |
+  |---|---|---|---|---|---|
+  | List position | the grid's ID | its number of buildings, from the grid table | different buildings you saved in it since it was handed out | Buildings − Edited | until it expires (24 hours after its date) |
 
-  A **Total** row adds up the grids still open and those handed out since the count started. It updates by itself when you save, when the grid table changes and every minute. Expired grids stay listed in grey for a day. Double-click a grid to zoom to it.
+  A **Total** row adds up the grids still open and those handed out since the count started. It updates by itself when you save, when the grid table changes and every minute. Expired grids stay listed in grey for a day. Double-click a grid to zoom to it and select its row. The row number is separate from the grid ID. **Grid done** places a tick by the number. **Next open** skips finished and expired grids, wrapping to the top of the list. It never marks a grid done for you.
 
   Horus finds the **ID**, **date** and **buildings count** fields as soon as you choose your grid layer, from their names (for example `grid_no`, `date` / `تاريخ`, `buildings` / `عدد_المباني`) and their values (a date typed as text is recognised too). ⚙ Settings › *Your grids* shows what it found; change a field there only if it's wrong, and change the 24 hours there too. A date without a time starts at midnight. If the grid table has no count, Horus counts the buildings whose centre lies in the grid. If it has no date field, the grids on the map view are listed.
 - **Export today's report** writes a CSV of the edits and a summary per grid (buildings and roads edited, buildings in the grid).
+
+### One building layer per district
+
+Load a single polygon layer named `sec`, the grid layer and the district building files. Open Horus and choose the grid layer on **Check**. With **Follow sec** on, double-clicking a row in **Edit log → Your grids** or pressing **Next open** switches the Buildings choice in Horus. With no grid selected, the grid under the map centre is used. Horus leaves QGIS's active editing layer alone.
+
+Horus tests a point inside the grid against the district polygons. It compares district attributes to layer names, ignoring spaces, underscores, common prefixes such as `مركز` and `مباني`, and Arabic spelling variants such as `أبو` and `ابو`. Numeric codes are matched from code or district fields. With no unique match, open the grid, choose the right **Buildings** layer, press **Link…** once and save the QGIS project. **Unlink…** restores automatic matching.
+
+Horus logs saves on every matched building layer while the panel is loaded, even after a switch or with **Follow sec** off. Each edit is assigned to the grid containing the edited feature. Small undated grid layers (up to 50 cells) stay listed across zooms with `sec` loaded. Larger undated layers list up to 50 cells in the map view.
 
 **Moving to another computer.** ⚙ Settings › *Your edit log* › **Keep it in a folder…**: choose a USB stick or a shared drive. Your saved edits, your count and your settings are kept there (one file per editor, so a team can share a folder). On the other computer choose the same folder and your count continues where you left it. Nothing is lost when you switch: both logs are added together. An organisation can set the folder for everyone with the environment variable `HORUS_QC_LOG_FOLDER`.
 

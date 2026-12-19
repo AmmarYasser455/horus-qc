@@ -168,13 +168,18 @@ class LocalStore:
                             [(t, t[:10], who, layer, kind, name, feat, action, grid)
                              for t, who, layer, kind, name, feat, action, grid in rows])
 
-    def edits_since(self, since):
+    def edits_since(self, since, with_layer=False):
         """The log since ``since`` ('YYYY-MM-DD HH:MM:SS'), newest first:
-        (time, editor, kind, layer name, feature key, action, grid)."""
-        return self._rows("SELECT time, editor, kind, layer_name, feat, action, grid FROM edits "
+        (time, editor, kind, layer name, feature key, action, grid), optionally followed by the layer key."""
+        rows = self._rows("SELECT time, editor, kind, layer_name, feat, action, grid, layer FROM edits "
                           "WHERE time>=? ORDER BY time DESC, rowid DESC", (since,))
+        return rows if with_layer else [row[:-1] for row in rows]
 
     # ---------------------------------------------------------- grids
+    def finished_grids(self, layer_key):
+        """Feature key -> time marked done for one grid layer."""
+        return dict(self._rows("SELECT cell, day FROM grids WHERE layer=?", (layer_key,)))
+
     def grid_done(self, layer_key, cell):
         return bool(self._rows("SELECT 1 FROM grids WHERE layer=? AND cell=?", (layer_key, cell)))
 

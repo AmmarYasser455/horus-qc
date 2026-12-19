@@ -22,6 +22,7 @@ from qgis.PyQt.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QStyle,
     QTabWidget,
     QTextBrowser,
     QToolButton,
@@ -46,8 +47,9 @@ from qgis.gui import QgsMapLayerComboBox
 
 from ..compat import GEOM_LINE, GEOM_POLYGON, MSG_CRITICAL, MSG_INFO, MSG_SUCCESS, MSG_WARNING, QAction, layer_filter
 from ..core.catalog import CHECKS, CRITICAL, HIGH, LIVE_CHECKS, LOW, MEDIUM, SEVERITY_COLORS, SEVERITY_RANK
+from ..core.districts import Districts, REFERENCE_NAMES, sec_layer
 from ..core.engine import Cancelled, run_job
-from ..core.grids import count_buildings, counted_cells, detect_fields, my_cells, time_left_text
+from ..core.grids import MAX_UNDATED, count_buildings, counted_cells, detect_fields, my_cells, next_open, time_left_text
 from ..core.jobs import SCOPE_ALL, SCOPE_EXTENT, SCOPE_GRID_SELECTED, SCOPE_SELECTED, ScopeError, build_job
 from ..core.settings import (
     LOG_FILE, QcSettings, count_since, earth_history, earth_layers, earth_speed, marks_shown, set_earth_history,
@@ -74,8 +76,6 @@ KEYWORDS = {
     "roads": ("road", "street", "way", "track", "طرق", "شارع"),
     "grid": ("grid", "zone", "block", "tile", "sheet", "cell", "شبك"),
 }
-# footprints to compare with (Open Buildings, Overture…) are never picked as the layer you edit
-REFERENCE_NAMES = ("open_build", "open build", "openbuild", "overture", "reference", "مرجع")
 AREA_AUTO = "auto"
 AREA_CHOICES = [
     (AREA_AUTO, "Auto: my selected grid cells, else the map view"),
@@ -127,6 +127,12 @@ class HorusDock(QDockWidget):
         self.task = None
         self.area_checked = False  # the list holds a full check, not only live results
         self._grid_watch = None
+        self.districts = None
+        self._district = None
+        self._follow = QTimer(self)
+        self._follow.setSingleShot(True)
+        self._follow.setInterval(250)
+        self._follow.timeout.connect(self._follow_district)
         self._closed = False
         self.store, store_problem = self._open_store()
         self.work = WorkTracker(self.store, lambda: self.settings.editor, lambda: self.grid_fields()[0])
@@ -209,10 +215,12 @@ class HorusDock(QDockWidget):
         self.work.saved.connect(self.refresh)
         QgsProject.instance().cleared.connect(self._on_project_cleared)
         QgsProject.instance().readProject.connect(self._on_read_project)
+        QgsProject.instance().layersAdded.connect(self._reload_districts)
         QgsProject.instance().layersRemoved.connect(self._layers_removed)
 
         remove_old_error_layer()
         self._autodetect_layers()
+        self._reload_districts()
         self._layers_changed()
         self._on_imagery(self.imagery.current())
         if store_problem:
@@ -377,6 +385,23 @@ class HorusDock(QDockWidget):
         self.cb_grid.setFilters(layer_filter("polygon"))
         self.cb_grid.setAllowEmptyLayer(True)
         form.addRow("Buildings", self.cb_buildings)
+        self.sec_row = QWidget()
+        row = QHBoxLayout(self.sec_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.chk_sec = QCheckBox("Follow sec")
+        self.chk_sec.setToolTip("Switch Buildings to the district of the grid at the map centre or the selected "
+                                "grids. All matched layers are logged even when following is off.")
+        self.chk_sec.setChecked(True)
+        self.chk_sec.toggled.connect(lambda *_: self._follow_district(force=True))
+        row.addWidget(self.chk_sec)
+        self.lbl_sec = QLabel()
+        self.lbl_sec.setWordWrap(True)
+        row.addWidget(self.lbl_sec, 1)
+        self.btn_link = QPushButton("Link…")
+        self.btn_link.clicked.connect(self._link_district)
+        row.addWidget(self.btn_link)
+        self.sec_row.hide()
+        form.addRow(self.sec_row)
         form.addRow("Roads", self.cb_roads)
         form.addRow("Grid", self.cb_grid)
         self.cb_area = QComboBox()
@@ -492,6 +517,7 @@ class HorusDock(QDockWidget):
     def _layers_changed(self, *_):
         if self._closed:  # the layer lists can still fire while QGIS removes the panel
             return
+        grid_changed = self._grid_watch is not self.grid()
         if self._grid_watch is not None:
             try:
                 self._grid_watch.selectionChanged.disconnect(self._grid_selection_changed)
@@ -502,12 +528,94 @@ class HorusDock(QDockWidget):
             self._grid_watch.selectionChanged.connect(self._grid_selection_changed)
         self.live.watch(self.buildings(), self.roads(), self.grid())
         self.saves.watch(self.buildings(), self.roads(), self.grid())
-        self.work.watch(self.buildings(), self.roads(), self.grid())
+        if grid_changed:
+            self._reload_districts()
+        else:
+            self._watch_work()
+            self._district_status()
         self._watch_grid_counts()
         self.refresh()
 
     def _grid_selection_changed(self, *_):
+        self._follow_district()
         self.refresh()
+
+    # ---------------------------------------------------------- district buildings
+    def _watch_work(self):
+        extra = self.districts.buildings() if self.districts else ()
+        self.work.watch(self.buildings(), self.roads(), self.grid(), extra_buildings=extra)
+
+    def _reload_districts(self, *_):
+        if self._closed:
+            return
+        sec = sec_layer()
+        if sec is None and self.districts is None:
+            self._watch_work()
+            return
+        self.districts = Districts(sec, self.grid()) if sec is not None and sec is not self.grid() else None
+        self.sec_row.setVisible(self.districts is not None)
+        self._watch_work()
+        self._follow_district(force=True)
+        self._recount.start()
+
+    def _follow_district(self, force=False):
+        if self._closed or not self.districts:
+            self._district = None
+            return
+        fid = self.districts.current(self.grid(), self.canvas)
+        changed = fid != self._district
+        self._district = fid
+        lid = self.districts.layers.get(fid)
+        if lid and (changed or force) and self.chk_sec.isChecked():
+            layer = QgsProject.instance().mapLayer(lid)
+            if layer is not None and layer is not self.buildings():
+                # A result from the previous district must not take the map back there.
+                if self.task is not None:
+                    self.task.cancel()
+                if self.errors or self.area_checked:
+                    self.area_checked = False
+                    self.set_errors([], select_first=False)
+                    self.guide.clear()
+                self.cb_buildings.setLayer(layer)
+        self._district_status()
+
+    def _district_status(self):
+        if not self.districts:
+            return
+        fid, layer = self._district, self.buildings()
+        lid = self.districts.layers.get(fid)
+        if fid is None:
+            text = "Centre the map on one grid"
+        elif lid is None:
+            text = "No match. Choose Buildings and link."
+        elif layer is None or lid != layer.id():
+            text = "Manual choice"
+        else:
+            text = "1 district linked" if len(self.districts.layers) == 1 else "%d districts linked" % len(self.districts.layers)
+        self.lbl_sec.setText(text)
+        self.lbl_sec.setToolTip("Logging matched layers:\n" + "\n".join(sorted(
+            lyr.name() for lyr in self.districts.buildings())))
+        linked = fid is not None and self.districts.is_linked(fid)
+        self.btn_link.setText("Unlink…" if linked else "Link…")
+        self.btn_link.setEnabled(fid is not None and (linked or (
+            layer is not None and layer.id() in self.districts.candidates and layer.id() != lid)))
+
+    def _link_district(self):
+        self._follow_district()
+        fid, layer = self._district, self.buildings()
+        if fid is None:
+            return
+        if self.districts.is_linked(fid):
+            layer = None
+            question = "Restore automatic matching for this grid's district?"
+        elif layer is not None and layer.id() in self.districts.candidates:
+            question = "Use “%s” for all grids in this district and log its saved edits?" % layer.name()
+        else:
+            return
+        if QMessageBox.question(self, "District buildings", question + " Save your QGIS project to keep this choice.") \
+                == QMessageBox.StandardButton.Yes:
+            self.districts.link(fid, layer)
+            self._reload_districts()
 
     # ---------------------------------------------------------------- reference buildings
     def _reference_clicked(self, *_):
@@ -705,6 +813,8 @@ class HorusDock(QDockWidget):
         QgsApplication.taskManager().addTask(self.task)
 
     def _on_task_done(self, exception, result=None):
+        if self.task is not None and self.task.isCanceled():
+            result = None
         self.task = None
         self.progress.setVisible(False)
         self.btn_run.setText("▶  Check")
@@ -955,22 +1065,36 @@ class HorusDock(QDockWidget):
         self.lbl_log_title = QLabel()
         lay.addWidget(self.lbl_log_title)
         self.log = QTreeWidget()
-        self.log.setHeaderLabels(["Time", "Feature", "Edit", "Grid"])
+        self.log.setHeaderLabels(["Time", "Feature", "Edit", "Grid", "Layer"])
         self.log.setRootIsDecorated(False)
         self.log.setAlternatingRowColors(True)
         self.log.setToolTip("Every saved edit to your buildings and roads. Double-click one to zoom to it.")
         self.log.itemDoubleClicked.connect(self._zoom_to_logged)
         lay.addWidget(self.log, 2)
 
-        lay.addWidget(QLabel("<b>Your grids</b>"))
+        nav = QHBoxLayout()
+        nav.addWidget(QLabel("<b>Your grids</b>"))
+        self.lbl_grid_layer = QLabel()
+        self.lbl_grid_layer.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_grid_layer.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        nav.addWidget(self.lbl_grid_layer, 1)
+        self.btn_next_grid = QPushButton("Next open →")
+        self.btn_next_grid.setToolTip("Go to the next grid in this list, skipping finished and expired grids. "
+                                      "Wraps to the top. Mark a grid with Grid done when you finish it.")
+        self.btn_next_grid.clicked.connect(self._next_grid)
+        nav.addWidget(self.btn_next_grid)
+        lay.addLayout(nav)
         self.grids = QTreeWidget()
-        self.grids.setHeaderLabels(["Grid", "Buildings", "Edited", "Left", "Time left"])
+        self.grids.setHeaderLabels(["#", "Grid", "Buildings", "Edited", "Left", "Time left"])
+        self.grids.setAlternatingRowColors(True)
+        self.grids.header().setMinimumSectionSize(20)
         self.grids.setRootIsDecorated(False)
         self.grids.setToolTip("Buildings: from the grid's count field (or counted inside it when it has none).\n"
                               "Edited: different buildings you saved in it since it was handed out.\n"
                               "Double-click a grid to zoom to it.")
         self.grids.itemDoubleClicked.connect(self._zoom_to_grid)
-        lay.addWidget(self.grids, 1)
+        self.grids.setMinimumHeight(self.grids.fontMetrics().height() * 6)
+        lay.addWidget(self.grids, 3)
         self.lbl_grid_fields = QLabel()
         self.lbl_grid_fields.setWordWrap(True)
         self.lbl_grid_fields.setStyleSheet("color: gray;")
@@ -1022,6 +1146,7 @@ class HorusDock(QDockWidget):
     def _layers_removed(self, *_):
         if not self._closed:  # the imagery layer may have been removed by hand
             self._on_imagery(self.imagery.current())
+            self._reload_districts()
 
     def _on_imagery(self, name):
         self.btn_imagery.setText("Imagery: %s" % name if name else "Imagery")
@@ -1155,7 +1280,9 @@ class HorusDock(QDockWidget):
         grid = self.grid()
         layer_key = layer_identity(grid)
         keys = keys_for(grid, grid.primaryKeyAttributes(), fids)
-        done = not all(self.store.grid_done(layer_key, k) for k in keys.values())
+        listed = {cell.fid: cell.done for cell, _ in self.cells}
+        done = not all(listed[fid] if fid in listed else self.store.grid_done(layer_key, key)
+                       for fid, key in keys.items())
         try:
             for k in keys.values():
                 self.store.set_grid_done(now_text(), layer_key, k, done)
@@ -1223,13 +1350,14 @@ class HorusDock(QDockWidget):
 
     def _fill_log(self, since):
         self.log.clear()
-        for when, _who, kind, layer_name, feat, action, grid in self.store.edits_since(since):
+        for when, _who, kind, layer_name, feat, action, grid, key in self.store.edits_since(since, with_layer=True):
             it = QTreeWidgetItem([when[11:16], "%s %s" % (KIND_LABELS.get(kind, kind), _feature_label(feat)),
-                                  ACTION_LABELS.get(action, action), grid])
-            it.setData(0, Qt.ItemDataRole.UserRole, (kind, feat))
+                                  ACTION_LABELS.get(action, action), grid, layer_name])
+            it.setData(0, Qt.ItemDataRole.UserRole, (kind, feat, key))
             it.setToolTip(1, layer_name)
+            it.setToolTip(4, layer_name)
             self.log.addTopLevelItem(it)
-        for col in range(self.log.columnCount()):
+        for col in range(self.log.columnCount() - 1):
             self.log.resizeColumnToContents(col)
 
     # ---------------------------------------------------------------- your grids
@@ -1255,7 +1383,9 @@ class HorusDock(QDockWidget):
         self._grid_wiring.append((self.canvas.extentsChanged, self._view_moved))
 
     def _view_moved(self, *_):
-        if self.grid() is not None and not self.grid_fields()[1]:  # undated grids follow the map view
+        if self.districts:
+            self._follow.start()
+        if self.grid() is not None and not self._all_undated(self.grid()) and not self.grid_fields()[1]:
             self._recount.start()
 
     def _schedule_recount(self, *_):
@@ -1267,16 +1397,38 @@ class HorusDock(QDockWidget):
         grid, buildings = self.grid(), self.buildings()
         id_field, date_field, count_field = self.grid_fields()
         now = datetime.datetime.now()
+        self.btn_next_grid.setEnabled(False)
+        self.lbl_grid_layer.clear()
+        self.btn_grid.setText("Grid done")
         view = None
         if grid is not None and not date_field:
             tx = QgsCoordinateTransform(self.canvas.mapSettings().destinationCrs(), grid.crs(), QgsProject.instance())
             try:
-                view = tx.transformBoundingBox(self.canvas.extent())
+                # Keep small district work lists intact after double-clicking an undated grid.
+                if self._all_undated(grid):
+                    view = grid.extent()
+                else:
+                    view = tx.transformBoundingBox(self.canvas.extent())
             except Exception:  # a map view the grid CRS can't hold shows no grids
                 view = None
         try:
             self.cells = my_cells(grid, id_field, date_field, self.settings.grid_hours, now, view, count_field)
-            count_buildings(self.cells, grid.crs() if grid is not None else None, buildings)
+            sources = {}
+            finished = self.store.finished_grids(layer_identity(grid)) if self.cells else {}
+            if grid is not None:
+                groups = {}
+                for cell, geometry in self.cells:
+                    layer = buildings
+                    if self.districts:
+                        fid = self.districts.district(geometry, grid.crs())
+                        lid = self.districts.layers.get(fid)
+                        if lid:
+                            layer = QgsProject.instance().mapLayer(lid)
+                            sources[cell.fid] = layer.name()
+                    if not cell.from_table:
+                        groups.setdefault(layer, []).append((cell, geometry))
+                for layer, cells in groups.items():
+                    count_buildings(cells, grid.crs(), layer)
         except Exception as e:  # counting must never get in the way of editing
             self.cells = []
             self.grids.clear()
@@ -1285,24 +1437,43 @@ class HorusDock(QDockWidget):
             return
         self.grids.clear()
         grey = QBrush(QColor("gray"))
-        for cell, _geom in self.cells:
-            since = cell.start.strftime("%Y-%m-%d %H:%M:%S") if cell.start is not None else count_since(self.store)
+        tick = self.style().standardIcon(QStyle.StandardPixmap.SP_DialogApplyButton)
+        selected = set(grid.selectedFeatureIds()) if self.cells else set()
+        current = next(iter(selected)) if len(selected) == 1 else None
+        if self.districts and current is not None:
+            label = sources.get(current, "No match · see Check")
+            self.lbl_grid_layer.setText(label)
+            self.lbl_grid_layer.setToolTip(label)
+        since_count = count_since(self.store)
+        for number, (cell, _geom) in enumerate(self.cells, 1):
+            since = cell.start.strftime("%Y-%m-%d %H:%M:%S") if cell.start is not None else since_count
+            cell.done = finished.get(cell.key, "") >= since
             cell.edited = self.store.edited_in_grid(cell.label, since)
             left = cell.left(now)
-            it = QTreeWidgetItem([cell.label, str(cell.buildings), str(cell.edited),
+            it = QTreeWidgetItem([str(number), cell.label, str(cell.buildings), str(cell.edited),
                                   str(max(0, cell.buildings - cell.edited)), time_left_text(left)])
             it.setData(0, Qt.ItemDataRole.UserRole, cell.fid)
-            for col in (1, 2, 3):
+            if cell.done:
+                it.setIcon(0, tick)
+                it.setToolTip(0, "Marked done " + finished[cell.key])
+            if self.districts:
+                it.setToolTip(1, "Buildings: " + sources.get(cell.fid, "No district match. Link on Check."))
+            for col in (2, 3, 4):
                 it.setTextAlignment(col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             if not cell.from_table:
-                it.setToolTip(1, "Counted inside the grid: its count field is empty")
+                it.setToolTip(2, "Counted inside the grid: its count field is empty")
             if left is not None and left.total_seconds() <= 0:
-                for col in range(5):
+                for col in range(self.grids.columnCount()):
                     it.setForeground(col, grey)
             if cell.start is not None:
-                it.setToolTip(4, "Handed out %s, expires %s" % (cell.start.strftime("%d %b %H:%M"),
+                it.setToolTip(5, "Handed out %s, expires %s" % (cell.start.strftime("%d %b %H:%M"),
                                                                cell.expires.strftime("%d %b %H:%M")))
             self.grids.addTopLevelItem(it)
+            if cell.fid == current:
+                self.grids.setCurrentItem(it)
+                if cell.done:
+                    self.btn_grid.setText("Undo done")
+        self.btn_next_grid.setEnabled(next_open(self.cells, current, now) is not None)
         self._add_total_row(now)
         for col in range(self.grids.columnCount()):
             self.grids.resizeColumnToContents(col)
@@ -1317,27 +1488,43 @@ class HorusDock(QDockWidget):
             return
         total = sum(c.buildings for c in cells)
         edited = sum(c.edited for c in cells)
-        it = QTreeWidgetItem(["Total (%d)" % len(cells), str(total), str(edited), str(max(0, total - edited)), ""])
+        it = QTreeWidgetItem(["", "Total (%d)" % len(cells), str(total), str(edited), str(max(0, total - edited)), ""])
         f = QFont()
         f.setBold(True)
-        for col in range(5):
+        for col in range(self.grids.columnCount()):
             it.setFont(col, f)
-        for col in (1, 2, 3):
+        for col in (2, 3, 4):
             it.setTextAlignment(col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        it.setToolTip(0, "The grids still open, and those handed out since the count started, added up. "
+        it.setToolTip(1, "The grids still open, and those handed out since the count started, added up. "
                          "This is your daily target unless you set a number in ⚙ Settings.")
         self.grids.addTopLevelItem(it)
+
+    def _all_undated(self, grid):
+        return self.districts is not None and 0 < grid.featureCount() <= MAX_UNDATED
 
     def _grid_fields_text(self, grid, id_field, date_field, count_field):
         if grid is None:
             return "Choose your grid layer on the Check tab."
         if not date_field:
+            if self._all_undated(grid):
+                return "No date field found in %s. Showing all grids in this layer." % grid.name()
             return ("No date field found in %s, so these are the grids on the map view. Choose the grid's ID and date "
                     "fields in ⚙ Settings." % grid.name())
         if not self.cells:
             return "No grid handed out in the last %g hours (date field: %s)." % (self.settings.grid_hours, date_field)
         return "Grid ID: %s · buildings: %s · date: %s · expires %g hours after its date" % (
             id_field or "feature id", count_field or "counted on the map", date_field, self.settings.grid_hours)
+
+    def _next_grid(self):
+        grid = self.grid()
+        if grid is None:
+            return
+        current = grid.selectedFeatureIds()[0] if grid.selectedFeatureCount() == 1 else None
+        index = next_open(self.cells, current, datetime.datetime.now())
+        if index is not None:
+            self._zoom_to_grid(self.grids.topLevelItem(index))
+        else:
+            self.btn_next_grid.setEnabled(False)
 
     def _zoom_to_grid(self, item, _col=0):
         grid = self.grid()
@@ -1347,17 +1534,23 @@ class HorusDock(QDockWidget):
             return
         zoom_to(self.canvas, geom, grid.crs())
         grid.selectByIds([fid])
+        self._follow_district(force=True)  # also when re-opening the already selected grid
+        if self.districts and self._district not in self.districts.layers:
+            self.push("No unique match in sec. Choose Buildings on Check and link it to the district.", 1, 8)
 
     def _zoom_to_logged(self, item, _col=0):
-        kind, feat = item.data(0, Qt.ItemDataRole.UserRole)
-        layer = self.buildings() if kind == BUILDING else self.roads()
-        f = _find_feature(layer, feat) if layer is not None else None
-        if f is None:
-            self.push("That %s isn't in the layer any more (deleted, or another layer is chosen)."
-                      % KIND_LABELS.get(kind, kind).lower(), 1)
-            return
-        zoom_to(self.canvas, f.geometry(), layer.crs())
-        layer.selectByIds([f.id()])
+        kind, feat, key = item.data(0, Qt.ItemDataRole.UserRole)
+        # District files can have identical feature IDs. Only look in the original source.
+        for layer in QgsProject.instance().mapLayers().values():
+            if not isinstance(layer, QgsVectorLayer) or layer_identity(layer) != key:
+                continue
+            f = _find_feature(layer, feat)
+            if f is not None:
+                zoom_to(self.canvas, f.geometry(), layer.crs())
+                layer.selectByIds([f.id()])
+                return
+        self.push("That %s is missing, filtered out, or its layer isn't loaded."
+                  % KIND_LABELS.get(kind, kind).lower(), 1)
 
     def export_report(self):
         name = "horus_edits_%s.csv" % datetime.date.today().isoformat()
@@ -1392,6 +1585,7 @@ class HorusDock(QDockWidget):
         if self.boost.on:
             self.boost.set_on(True)
         self._autodetect_layers()
+        self._reload_districts()
         self._on_imagery(self.imagery.current())
         self.refresh()
 
@@ -1412,6 +1606,7 @@ class HorusDock(QDockWidget):
         self.saves.stop()
         self.earth.cleanup()
         self.work.watch(None, None)
+        self._follow.stop()
         self._clock.stop()
         self._recount.stop()
         for sig, slot in self._grid_wiring:
@@ -1433,7 +1628,7 @@ class HorusDock(QDockWidget):
         self.store.close()
         project = QgsProject.instance()
         for sig, slot in ((project.cleared, self._on_project_cleared), (project.readProject, self._on_read_project),
-                          (project.layersRemoved, self._layers_removed)):
+                          (project.layersAdded, self._reload_districts), (project.layersRemoved, self._layers_removed)):
             try:
                 sig.disconnect(slot)
             except (TypeError, RuntimeError):

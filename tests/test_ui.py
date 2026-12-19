@@ -207,7 +207,7 @@ class UiTest(unittest.TestCase):
         self.assertIn("Roads: 0 new · 0 changed · 1 deleted", d.lbl_stats.text())
         self.assertEqual(d.pb_today.value(), 1)
         # the fixture grid has no date field: the grid on the map view is listed, its buildings counted
-        rows = [[d.grids.topLevelItem(i).text(c) for c in range(5)] for i in range(d.grids.topLevelItemCount())]
+        rows = [[d.grids.topLevelItem(i).text(c) for c in range(1, 6)] for i in range(d.grids.topLevelItemCount())]
         self.assertEqual(rows, [["cell", str(cells_inside(self.b)), "1", str(cells_inside(self.b) - 1), ""]])
         self.assertIn("No date field", d.lbl_grid_fields.text())
         d._zoom_to_logged(d.log.topLevelItem(1))
@@ -240,7 +240,7 @@ class UiTest(unittest.TestCase):
         grids.dataProvider().addFeatures(feats)
         QgsProject.instance().addMapLayer(grids)
         d.cb_grid.setLayer(grids)
-        table = lambda: [[d.grids.topLevelItem(i).text(c) for c in range(5)]  # noqa: E731
+        table = lambda: [[d.grids.topLevelItem(i).text(c) for c in range(1, 6)]  # noqa: E731
                          for i in range(d.grids.topLevelItemCount())]
         self.assertEqual([r[:4] for r in table()], [["7", "640", "0", "640"], ["Total (1)", "640", "0", "640"]])
         # grid 8 is three days old; the target is the buildings of your grids, no calculator needed

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from qgis.core import QgsCoordinateTransform, QgsFeatureRequest, QgsGeometry, QgsProject, QgsRectangle
 
 from .geomutils import safe_point
-from .store import _no_geometry as no_geometry
+from .store import _no_geometry as no_geometry, key_of
 
 # field names tried in order (lower case); names containing these parts come next
 ID_NAMES = ("grid_id", "gridid", "grid_no", "grid_num", "grid_code", "grid", "cell_id", "id", "no", "num",
@@ -40,6 +40,8 @@ class GridCell:
     buildings: int = 0
     from_table: bool = False  # buildings read from the grid's count field, not counted
     edited: int = 0
+    key: str = ""
+    done: bool = False
 
     def left(self, now):
         """Time left as a timedelta (negative once expired), or None without a date."""
@@ -144,11 +146,11 @@ def _count_value(feature, count_field):
         return None
 
 
-def _cell(feature, id_field, count_field, start=None, hours=24):
+def _cell(feature, id_field, count_field, pk, start=None, hours=24):
     expires = start + datetime.timedelta(hours=hours) if start is not None else None
     count = _count_value(feature, count_field)
     return GridCell(feature.id(), cell_label(feature, id_field), start, expires,
-                    count or 0, count is not None)
+                    count or 0, count is not None, key=key_of(feature, pk))
 
 
 def my_cells(grid, id_field, date_field, hours, now, view_rect=None, count_field=""):
@@ -160,6 +162,7 @@ def my_cells(grid, id_field, date_field, hours, now, view_rect=None, count_field
     """
     if grid is None:
         return []
+    pk = grid.primaryKeyAttributes()
     out = []
     if date_field:
         oldest = now - datetime.timedelta(hours=hours + SHOW_EXPIRED_HOURS)
@@ -167,15 +170,27 @@ def my_cells(grid, id_field, date_field, hours, now, view_rect=None, count_field
             start = start_of(f.attribute(date_field))
             if start is None or start < oldest or start > now + datetime.timedelta(days=1) or not f.hasGeometry():
                 continue
-            out.append((_cell(f, id_field, count_field, start, hours), QgsGeometry(f.geometry())))
+            out.append((_cell(f, id_field, count_field, pk, start, hours), QgsGeometry(f.geometry())))
         out.sort(key=lambda cg: (cg[0].expires, cg[0].label))
     elif view_rect is not None:
         req = QgsFeatureRequest().setFilterRect(view_rect)
         for f in grid.getFeatures(req):
             if f.hasGeometry() and len(out) < MAX_UNDATED:
-                out.append((_cell(f, id_field, count_field), QgsGeometry(f.geometry())))
+                out.append((_cell(f, id_field, count_field, pk), QgsGeometry(f.geometry())))
         out.sort(key=lambda cg: cg[0].label)
     return out
+
+
+def next_open(cells, current_fid, now):
+    """Next available row in list order, wrapping once and never returning the current grid."""
+    start = next((i + 1 for i, (c, _) in enumerate(cells) if c.fid == current_fid), 0)
+    for offset in range(len(cells)):
+        i = (start + offset) % len(cells)
+        cell = cells[i][0]
+        if cell.fid == current_fid or cell.done or (cell.expires is not None and cell.expires <= now):
+            continue
+        return i
+    return None
 
 
 def count_buildings(cells, grid_crs, buildings):

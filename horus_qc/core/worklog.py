@@ -8,6 +8,7 @@ or coordinates are stored.
 
 import datetime
 
+from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QObject, pyqtSignal
 from qgis.core import (
     QgsCoordinateTransform,
@@ -102,6 +103,8 @@ class _LayerLog:
             sig.connect(slot)
 
     def disconnect(self):
+        if sip.isdeleted(self.layer):  # cached PyQt signals are unsafe once QGIS has removed their sender
+            return
         try:
             for sig, slot in self.wiring:
                 sig.disconnect(slot)
@@ -159,7 +162,7 @@ class _LayerLog:
 
 
 class WorkTracker(QObject):
-    """Logs saved edits on the buildings and the roads layer."""
+    """Logs saved edits on the building layers and the roads layer."""
 
     saved = pyqtSignal()
 
@@ -171,15 +174,18 @@ class WorkTracker(QObject):
         self.grid = None
         self._logs = []
 
-    def watch(self, buildings, roads, grid=None):
-        """Follow these layers (None to stop)."""
+    def watch(self, buildings, roads, grid=None, extra_buildings=()):
+        """Follow each project layer once, even when Check selects a district already watched."""
         self.grid = grid
-        wanted = [(lyr, kind) for lyr, kind in ((buildings, BUILDING), (roads, ROAD)) if lyr is not None]
-        if [(log.layer, log.kind) for log in self._logs] == wanted:
-            return
-        for log in self._logs:
+        wanted = {lyr: BUILDING for lyr in (buildings, *extra_buildings) if lyr is not None}
+        if roads is not None:
+            wanted[roads] = ROAD
+        # Keep pending snapshots if the selection changes during a save.
+        previous = {(log.layer, log.kind): log for log in self._logs}
+        self._logs = [previous.pop((lyr, kind), None) or _LayerLog(self, lyr, kind)
+                      for lyr, kind in wanted.items()]
+        for log in previous.values():
             log.disconnect()
-        self._logs = [_LayerLog(self, lyr, kind) for lyr, kind in wanted]
 
     def record(self, log, rows):
         try:
