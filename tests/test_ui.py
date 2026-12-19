@@ -61,9 +61,10 @@ class UiTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: d.task is None), "task did not finish")
         return d.errors
 
-    def test_only_check_and_edit_log(self):
+    def test_check_edit_log_and_coverage(self):
         d = self.dock
-        self.assertEqual([d.tabs.tabText(i).split()[-2:] for i in range(d.tabs.count())], [["1", "Check"], ["Edit", "log"]])
+        self.assertEqual([d.tabs.tabText(i).split() for i in range(d.tabs.count())],
+                         [["1", "Check"], ["2", "Edit", "log"], ["3", "Coverage"]])
         for gone in ("btn_fix", "review", "btn_review"):
             self.assertFalse(hasattr(d, gone), gone)
         for module in ("horus_qc.core.fixes", "horus_qc.ui.review", "horus_qc.core.review", "horus_qc.core.block"):

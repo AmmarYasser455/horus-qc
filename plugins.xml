@@ -1,24 +1,26 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plugins>
-  <pyqgis_plugin name="Horus QC" version="2.3.1-beta.1" plugin_id="horus_qc">
+  <pyqgis_plugin name="Horus QC" version="2.3.1-beta.2" plugin_id="horus_qc">
     <description>Live topology checks for building &amp; road digitising, an edit log with a daily target, and Google Earth Pro following your map.</description>
     <about>Horus QC helps teams that digitise buildings and roads from satellite imagery, grid by grid.
 
 1 Check: topology problems in your grid (22 checks, measured in metres): duplicates, buildings inside or overlapping each other, slivers and hairline gaps on shared walls, buildings on roads or across the grid edge, broken outlines, roads on top of each other, roads that stop short of or run past a junction, dead ends and roads cut off from the network. Turn on Live and the list follows your edits: problems in what you change appear by themselves, no need to press Check. Problems are grouped by type; click one to zoom to it and read what to do.
 2 Edit log: every saved edit to your buildings and roads, with its time and grid, a daily target, finished grids and a CSV report. Only saved edits count, so undone work never does. Your grids lists the grids handed out to you today from your grid table (ID, date, number of buildings), with the buildings you edited, the buildings left and the time left before each grid expires. Your target is their buildings added up. When QGIS refuses to save, Horus tells you why. Keep the log in a folder of your choice and your count follows you to another computer.
 
+3 Coverage: keep track of areas displayed at inspection scale. Jump to an unseen area and resume progress per grid.
+
 Imagery: Esri World Imagery built in, plus Google, Bing or any imagery saved as a tile connection in your QGIS, one click to switch and compare. Google Earth Pro can follow the QGIS map (experimental). Everything runs on your computer: Horus never changes your tables and never saves edits for you.
 
 Topology logic is ported from OVC (https://github.com/AmmarYasser455/ovc).</about>
-    <version>2.3.1-beta.1</version>
+    <version>2.3.1-beta.2</version>
     <qgis_minimum_version>3.22.0</qgis_minimum_version>
     <qgis_maximum_version>4.99.0</qgis_maximum_version>
     <supports_qt6>True</supports_qt6>
     <homepage>https://github.com/AmmarYasser455/horus-qc</homepage>
-    <file_name>horus_qc.2.3.1-beta.1.zip</file_name>
+    <file_name>horus_qc.2.3.1-beta.2.zip</file_name>
     <icon>https://github.com/AmmarYasser455/horus-qc/raw/main/horus_qc/icons/horus.png</icon>
     <author_name>Ammar Yasser</author_name>
-    <download_url>https://raw.githubusercontent.com/AmmarYasser455/horus-qc/beta/packages/horus_qc.2.3.1-beta.1.zip</download_url>
+    <download_url>https://raw.githubusercontent.com/AmmarYasser455/horus-qc/beta/packages/horus_qc.2.3.1-beta.2.zip</download_url>
     <uploaded_by>AmmarYasser455</uploaded_by>
     <create_date>2026-12-19</create_date>
     <update_date>2026-12-19</update_date>

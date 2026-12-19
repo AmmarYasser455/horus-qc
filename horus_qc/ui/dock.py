@@ -1,4 +1,4 @@
-"""The Horus QC panel: 1 Check (topology problems, live while you edit), 2 Edit log, Google Earth, ⚙ Settings."""
+"""The Horus QC panel: 1 Check (topology problems, live while you edit), 2 Edit log, 3 Coverage, Google Earth, ⚙ Settings."""
 
 import csv
 import datetime
@@ -62,6 +62,7 @@ from ..core.worklog import WorkTracker, now_text
 from .alleys import Blink, ShadowBoost, restore_left_boosts
 from .reference import ReferenceBuildings, reference_layer
 from ..core.settings import reference_allowed
+from .coverage import CoveragePanel
 from .earth import HISTORY_AUTO, HISTORY_NEWEST, MAX_FEATURES, EarthSync, layers_kml, winter_date
 from .imagery import ESRI, Imagery, sources
 from .live import LiveChecker
@@ -197,6 +198,8 @@ class HorusDock(QDockWidget):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_check_tab(), "1  Check")
         self.tabs.addTab(self._build_log_tab(), "2  Edit log")
+        self.coverage = CoveragePanel(self)
+        self.tabs.addTab(self.coverage, "3  Coverage")
         lay.addWidget(self.tabs, 1)
         self.setWidget(root)
 
@@ -508,11 +511,17 @@ class HorusDock(QDockWidget):
                     return True
             return False
 
-        find("buildings", self.cb_buildings, GEOM_POLYGON)
+        found_buildings = find("buildings", self.cb_buildings, GEOM_POLYGON)
         if not find("roads", self.cb_roads, GEOM_LINE):
             self.cb_roads.setLayer(None)
-        if not find("grid", self.cb_grid, GEOM_POLYGON) or self.cb_grid.currentLayer() is self.cb_buildings.currentLayer():
+        if not find("grid", self.cb_grid, GEOM_POLYGON):
             self.cb_grid.setLayer(None)
+        elif self.cb_grid.currentLayer() is self.cb_buildings.currentLayer():
+            # With only a grid loaded the Qt combo initially picks it for both roles.
+            if found_buildings:
+                self.cb_grid.setLayer(None)
+            else:
+                self.cb_buildings.setLayer(None)
 
     def _layers_changed(self, *_):
         if self._closed:  # the layer lists can still fire while QGIS removes the panel
@@ -1394,6 +1403,7 @@ class HorusDock(QDockWidget):
 
     def refresh_grids(self):
         """Fill "Your grids": active cells, buildings inside, buildings edited, time left."""
+        self.coverage.sync()
         grid, buildings = self.grid(), self.buildings()
         id_field, date_field, count_field = self.grid_fields()
         now = datetime.datetime.now()
@@ -1590,6 +1600,7 @@ class HorusDock(QDockWidget):
         self.refresh()
 
     def _on_project_cleared(self):
+        self.coverage.track.setChecked(False)
         self.errors, self.order, self.items, self.groups = [], [], {}, {}
         self.area_checked = False
         self.marks.clear()
@@ -1602,6 +1613,7 @@ class HorusDock(QDockWidget):
         self._closed = True
         if self.task is not None:
             self.task.cancel()
+        self.coverage.cleanup()
         self.live.stop()
         self.saves.stop()
         self.earth.cleanup()

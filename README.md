@@ -9,7 +9,7 @@
 
 <p align="center">
   <b>Live topology checks and an edit log for building &amp; road digitising in QGIS</b><br>
-  1 Check: problems appear while you edit · 2 Edit log: your saved work and daily target
+  1 Check: problems appear while you edit · 2 Edit log: your saved work and daily target · 3 Coverage: find gaps in your map review
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 ## Install Horus QC in QGIS
 
-Choose **[Beta](#install-the-beta)** for automatic district switching with `sec`, logging across building layers and numbered grids. Choose **[Stable](#install-the-stable-release)** for the latest official release. Both use the same plugin ID, so installing one replaces the other in your current QGIS profile.
+Choose **[Beta](#install-the-beta)** for the [Coverage map](#3-coverage), automatic district switching with `sec`, logging across building layers and numbered grids. Choose **[Stable](#install-the-stable-release)** for the latest official release. Both use the same plugin ID, so installing one replaces the other in your current QGIS profile.
 
 ### Install the beta
 
@@ -37,7 +37,7 @@ Choose **[Beta](#install-the-beta)** for automatic district switching with `sec`
 
 4. Click **OK** and **Reload repositories**.
 5. Open **All**, search for `Horus QC` and select it. Choose the **experimental** install option, or the **experimental** upgrade option if Horus is already installed.
-6. Make sure **Horus QC** is checked in **Installed**. Press **Ctrl+Alt+H** to open it. Go to **Edit log → Your grids** and look for **Next open** to confirm you have the new grid controls.
+6. Make sure **Horus QC** is checked in **Installed**. Press **Ctrl+Alt+H** to open it. Look for the **3 Coverage** tab to confirm the update.
 
 **For future updates**, keep the repository enabled. Reload repositories, find **Horus QC** under **All** and choose the experimental upgrade when available. You only need to add the URL once.
 
@@ -58,10 +58,11 @@ Choose **[Beta](#install-the-beta)** for automatic district switching with `sec`
 
 ## Overview
 
-Horus QC is made for teams that **digitise and correct building footprints and roads from satellite imagery, one grid cell at a time**. It does three things:
+Horus QC is made for teams that **digitise and correct building footprints and roads from satellite imagery, one grid cell at a time**.
 
 - **1 Check** lists the topology problems in your grid by type. Tick **Live** and the list follows your edits: problems in what you change appear by themselves, without pressing Check. Click a problem to zoom to it and read what to do.
 - **2 Edit log** records every edit you save to your buildings and roads, with its time and grid cell, and counts them against your daily target.
+- **3 Coverage** shows which parts of the current grid you have viewed up close. Click a tile or jump to the next unseen area.
 - **Imagery** puts satellite imagery under your layers and switches between sources in one click: Esri World Imagery, plus Google, Bing or any imagery saved in your QGIS.
 - **Google Earth** makes Google Earth Pro follow the QGIS map.
 
@@ -126,6 +127,27 @@ Horus tests a point inside the grid against the district polygons. It compares d
 Horus logs saves on every matched building layer while the panel is loaded, even after a switch or with **Follow sec** off. Each edit is assigned to the grid containing the edited feature. Small undated grid layers (up to 50 cells) stay listed across zooms with `sec` loaded. Larger undated layers list up to 50 cells in the map view.
 
 **Moving to another computer.** ⚙ Settings › *Your edit log* › **Keep it in a folder…**: choose a USB stick or a shared drive. Your saved edits, your count and your settings are kept there (one file per editor, so a team can share a folder). On the other computer choose the same folder and your count continues where you left it. Nothing is lost when you switch: both logs are added together. An organisation can set the folder for everyone with the environment variable `HORUS_QC_LOG_FOLDER`.
+
+### 3 Coverage
+
+<p align="center"><img src="docs/coverage.png" width="395" alt="Coverage of a sample grid, with a map outline, tile legend, opacity slider and Next unseen area button"></p>
+
+1. Choose the **Grid** layer on **Check**. Double-click a row in **Edit log → Your grids**, or select one grid polygon in QGIS.
+2. Open **3 Coverage** and click **Start tracking**. Set **Count views at** to your preferred scale. At the default 1:1,000, a view at 1:500 counts and a view at 1:2,000 does not. Hold each view still for a second after rendering.
+3. Use **Next unseen area** to move to an unvisited tile. When all tiles have been visited, the button targets remaining gaps in partial tiles. You can also click any tile. **Fit grid** returns to the overview.
+4. Switch back to **Check** or **Edit log** and keep working. The Coverage tab shows your percentage. **Pause tracking** stops recording. Hiding the Horus panel suspends tracking until you show it again.
+
+| Tile | Meaning |
+|---|---|
+| Coral with a dot | No sample in this tile has been on screen at the chosen scale. |
+| Amber with a slash | Some samples have been on screen. |
+| Teal | All samples in this tile have been on screen. |
+
+The dark outline follows your current map view. Turn off **Map overlay** to see the imagery without tint, or adjust **Opacity**. Both controls leave tracking unchanged.
+
+**What the percentage means.** Horus clips up to 100 tiles to the grid boundary and samples each tile. The estimate includes the viewed share of partial tiles and weights tiles by area. Repeated views count only once. Even 100% cannot verify that you inspected every building. Use **Grid done** yourself after reviewing the grid.
+
+**Saved progress.** Horus stores coverage in your local QGIS settings, separate from the portable edit log. It saves a grid fingerprint and sample flags without coordinates or screenshots. Reopen the same grid and press **Start tracking** to resume. A new assignment date or changed boundary starts separate progress. **Reset…** asks before clearing coverage for just the selected grid and pauses tracking. Your saved edits and finished grids stay intact.
 
 ### ⚙ Settings
 Your name, the target, live checks, where your edit log is kept, your grid layer's ID / date / buildings fields and how long a grid lasts, which problems to look for, and every threshold. You only need it to tune Horus to your project.
