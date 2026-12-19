@@ -21,6 +21,43 @@
 
 ---
 
+## Install Horus QC in QGIS
+
+Choose **[Beta](#install-the-beta)** for automatic district switching with `sec`, logging across building layers and numbered grids. Choose **[Stable](#install-the-stable-release)** for the latest official release. Both use the same plugin ID, so installing one replaces the other in your current QGIS profile.
+
+### Install the beta
+
+1. Open **Plugins → Manage and Install Plugins… → Settings** in QGIS.
+2. Check **Show also experimental plugins**.
+3. Under **Plugin repositories**, click **Add…**. Enter `Horus QC Beta` in **Name** and paste this address into **URL**.
+
+   ```text
+   https://raw.githubusercontent.com/AmmarYasser455/horus-qc/beta/plugins.xml
+   ```
+
+4. Click **OK** and **Reload repositories**.
+5. Open **All**, search for `Horus QC` and select it. Choose the **experimental** install option, or the **experimental** upgrade option if Horus is already installed.
+6. Make sure **Horus QC** is checked in **Installed**. Press **Ctrl+Alt+H** to open it. Go to **Edit log → Your grids** and look for **Next open** to confirm you have the new grid controls.
+
+**For future updates**, keep the repository enabled. Reload repositories, find **Horus QC** under **All** and choose the experimental upgrade when available. You only need to add the URL once.
+
+**If you only see the stable version**, check that the beta repository is enabled, its URL ends in `/beta/plugins.xml`, and **Show also experimental plugins** is still checked. Reload repositories. If the repository is unavailable, check whether your network allows access to `raw.githubusercontent.com`.
+
+### Install the stable release
+
+1. To switch back from the beta, disable **Horus QC Beta** under **Plugins → Manage and Install Plugins… → Settings**.
+2. In **Settings**, click **Add…** if you haven't already added the stable repository. Enter `Horus QC Stable` in **Name** and paste this address into **URL**.
+
+   ```text
+   https://raw.githubusercontent.com/AmmarYasser455/horus-qc/main/plugins.xml
+   ```
+
+3. Click **OK** and **Reload repositories**. Under **All**, search for `Horus QC` and install the stable version. If you already have the beta, choose the stable downgrade or reinstall option.
+
+**Manual installation** is also available. Download the `horus_qc-x.y.z.zip` plugin asset from the [latest GitHub release](https://github.com/AmmarYasser455/horus-qc/releases/latest). In QGIS, open **Plugins → Manage and Install Plugins… → Install from ZIP**, select the downloaded file and click **Install Plugin**. The GitHub source code archives do not install as QGIS plugins.
+
+## Overview
+
 Horus QC is made for teams that **digitise and correct building footprints and roads from satellite imagery, one grid cell at a time**. It does three things:
 
 - **1 Check** lists the topology problems in your grid by type. Tick **Live** and the list follows your edits: problems in what you change appear by themselves, without pressing Check. Click a problem to zoom to it and read what to do.
@@ -33,22 +70,6 @@ It's the QGIS successor of [OVC (Overlap Violation Checker)](https://github.com/
 | 1 Check | 2 Edit log | ⚙ Settings |
 |---|---|---|
 | <img src="docs/check-tab.png" width="260"> | <img src="docs/log-tab.png" width="260"> | <img src="docs/settings.png" width="260"> |
-
-## Install
-
-**From QGIS (recommended):** go to **Plugins → Manage and Install Plugins… → All**, search for **Horus QC**, then **Install Plugin**. QGIS tells you when a new version is out (**Upgradable** tab).
-
-> Brand-new plugins are reviewed by the QGIS plugin team before they appear in the list. Until then, use one of the options below.
-
-**From this repository, with automatic updates:** go to **Plugins → Manage and Install Plugins… → Settings → Add…** and add:
-
-```
-https://raw.githubusercontent.com/AmmarYasser455/horus-qc/main/plugins.xml
-```
-
-**From ZIP:** download `horus_qc-x.y.z.zip` from the [latest release](https://github.com/AmmarYasser455/horus-qc/releases/latest), then go to **Plugins → Manage and Install Plugins… → Install from ZIP**.
-
-Open the panel with the 👁 toolbar icon or **Ctrl+Alt+H**.
 
 ## How to use it
 
