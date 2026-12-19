@@ -1,6 +1,8 @@
 """plugins.xml, the plugin repository for installing Horus straight from GitHub, must install in QGIS."""
 
+import configparser
 import os
+import zipfile
 import unittest
 import xml.etree.ElementTree as ET  # nosec B405 - the repo's own plugins.xml
 
@@ -26,4 +28,21 @@ class PluginsXml(unittest.TestCase):
         v = metadata_version()
         self.assertEqual(self.node.findtext("version"), v)
         self.assertEqual(self.node.get("version"), v)
-        self.assertTrue(self.node.findtext("download_url").endswith("/releases/download/v%s/horus_qc-%s.zip" % (v, v)))
+        meta = configparser.ConfigParser(interpolation=None)
+        meta.read(os.path.join(ROOT, "horus_qc", "metadata.txt"), encoding="utf-8")
+        beta = meta.getboolean("general", "experimental")
+        self.assertEqual(self.node.findtext("experimental"), str(beta))
+        if not beta:
+            self.assertTrue(self.node.findtext("download_url").endswith("/releases/download/v%s/horus_qc-%s.zip" % (v, v)))
+            return
+        filename = "horus_qc.%s.zip" % v
+        self.assertEqual(self.node.findtext("file_name"), filename)
+        self.assertEqual(self.node.findtext("download_url"),
+                         "https://raw.githubusercontent.com/AmmarYasser455/horus-qc/beta/packages/" + filename)
+        with zipfile.ZipFile(os.path.join(ROOT, "packages", filename)) as archive:
+            self.assertIsNone(archive.testzip())
+            for name in archive.namelist():
+                self.assertTrue(name.startswith("horus_qc/"))
+                if name.endswith((".py", "metadata.txt")):
+                    with open(os.path.join(ROOT, name), "rb") as src:
+                        self.assertEqual(archive.read(name), src.read(), name)

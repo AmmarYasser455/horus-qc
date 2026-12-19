@@ -34,7 +34,19 @@ It's the QGIS successor of [OVC (Overlap Violation Checker)](https://github.com/
 |---|---|---|
 | <img src="docs/check-tab.png" width="260"> | <img src="docs/log-tab.png" width="260"> | <img src="docs/settings.png" width="260"> |
 
-## Install
+## Install the beta from QGIS
+
+Go to **Plugins → Manage and Install Plugins… → Settings**, enable **Show also experimental plugins**, and add **Horus QC Beta** with this URL:
+
+```
+https://raw.githubusercontent.com/AmmarYasser455/horus-qc/beta/plugins.xml
+```
+
+Reload the repositories. Under **All**, find **Horus QC** and choose the experimental installation or upgrade. This replaces the installed Horus QC in this QGIS profile. To return to stable, disable the beta repository and reinstall the stable release.
+
+For maintainers, increment the beta version in `horus_qc/metadata.txt`, keep `experimental=True`, run `python scripts/build_zip.py` and commit the new ZIP under `packages/` alongside `plugins.xml` and the source to `beta`. Keep the previous ZIP available for cached indexes. No release tag is needed.
+
+## Install the stable version
 
 **From QGIS (recommended):** go to **Plugins → Manage and Install Plugins… → All**, search for **Horus QC**, then **Install Plugin**. QGIS tells you when a new version is out (**Upgradable** tab).
 
